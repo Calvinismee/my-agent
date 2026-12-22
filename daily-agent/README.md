@@ -1,6 +1,6 @@
 # Daily Agent v1 — Discord Mobile Git-Bot (Dokploy + Antigravity CLI)
 
-Personal Discord bot for remote coding from your phone on an Ubuntu VPS using a **2-container sidecar architecture (`bot` + `worker`)** — no LLM tool calling and no `/var/run/docker.sock` mount.
+Personal Discord bot for remote coding from your phone on an Ubuntu VPS using a **sidecar architecture (`bot` + `worker` + `9router`)** — no LLM tool calling and no `/var/run/docker.sock` mount.
 
 ## Architecture
 
@@ -9,10 +9,10 @@ Discord (Phone)
    │
    ▼
 [Container: bot] ──HTTP/SSE (internal Docker)──▶ [Container: worker]
-   │  • #daily-chat → OpenAI-compatible LLM          • agy -p ... --output-format stream-json
-   │  • #coding-agent / /code → thread + diff        • Branch-only: agent/<thread-id>
-   │  • #vps-logs → audit log                        • Isolated SSH key (Approve & Push only)
-   └─ Strict OWNER_ID whitelist
+   │  • #coding-agent / /code → thread + diff        • agy -p ... --output-format stream-json
+   │  • #vps-logs → audit log                        • Branch-only: agent/<thread-id>
+   │  • #daily-chat ──HTTP──▶ [Container: 9router]   • Isolated SSH key (Approve & Push only)
+   └─ Strict OWNER_ID whitelist   (OpenAI-compatible gateway on :20128)
 ```
 
 - **`bot`**: Lightweight (`python:3.12-slim`) with no access to project files or SSH keys.
@@ -57,9 +57,17 @@ Make sure all repos live under `HOST_PROJECTS_DIR` (default `/workspace/projects
 1. In Dokploy, create a **Compose** service pointing to `daily-agent/`.
 2. Copy `.env.example` into Dokploy's **Environment** tab and fill in all required values.
    - Generate the internal shared secret with `openssl rand -hex 32` → set `WORKER_SHARED_SECRET`.
-   - If running `9router` on the VPS host, set `LLM_BASE_URL=http://host.docker.internal:20128/v1`.
+   - Set `NINE_ROUTER_INITIAL_PASSWORD` to a strong password.
+   - Keep `LLM_BASE_URL=http://9router:20128/v1` (uses the internal `9router` container).
 3. Keep `worker` private — do **not** expose its port or attach a public domain.
 4. Click **Deploy**.
+
+### 9Router Setup
+
+1. Attach a domain in Dokploy's **Domains** tab to service **`9router`** on port **`20128`** (or uncomment the `127.0.0.1:20128:20128` port mapping in `docker-compose.yml` and use an SSH tunnel).
+2. Log in to the 9Router dashboard with `NINE_ROUTER_INITIAL_PASSWORD` and change your password.
+3. Link your upstream providers under **Providers** and generate a gateway API key.
+4. Set `LLM_API_KEY` (the 9Router gateway key) and `LLM_MODEL` (your configured model/combo ID) in Dokploy's **Environment** tab, then redeploy `bot`.
 
 ## 4. First-Time Antigravity CLI (`agy`) Login
 

@@ -29,6 +29,23 @@ services:
       - daily_agent_net
     # Do not expose the worker port publicly or to the internet.
 
+  9router:
+    image: decolua/9router:latest
+    restart: unless-stopped
+    expose:
+      - "20128"
+    # Uncomment to access the dashboard via SSH tunnel instead of a Dokploy domain:
+    # ports:
+    #   - "127.0.0.1:20128:20128"
+    environment:
+      DATA_DIR: /app/data
+      INITIAL_PASSWORD: ${NINE_ROUTER_INITIAL_PASSWORD:-change_me_now}
+      REQUIRE_API_KEY: ${NINE_ROUTER_REQUIRE_API_KEY:-true}
+    volumes:
+      - nine_router_data:/app/data
+    networks:
+      - daily_agent_net
+
   bot:
     build:
       context: .
@@ -36,6 +53,7 @@ services:
     restart: unless-stopped
     depends_on:
       - worker
+      - 9router
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN}
       OWNER_ID: ${OWNER_ID}
@@ -43,7 +61,7 @@ services:
       DAILY_CHAT_CHANNEL_ID: ${DAILY_CHAT_CHANNEL_ID}
       CODING_AGENT_CHANNEL_ID: ${CODING_AGENT_CHANNEL_ID}
       VPS_LOGS_CHANNEL_ID: ${VPS_LOGS_CHANNEL_ID}
-      LLM_BASE_URL: ${LLM_BASE_URL}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://9router:20128/v1}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL}
       LLM_SYSTEM_PROMPT: ${LLM_SYSTEM_PROMPT:-}
@@ -62,6 +80,7 @@ services:
 volumes:
   agy_gemini:
   agy_config:
+  nine_router_data:
 
 networks:
   daily_agent_net:
