@@ -113,7 +113,7 @@ class DailyAgent:
         )
         reply = (response.choices[0].message.content or "").strip()
         if not reply:
-            reply = "(Model returned an empty response.)"
+            reply = "(No transmission received from model.)"
 
         history.append({"role": "user", "content": user_message})
         history.append({"role": "assistant", "content": reply})
@@ -131,9 +131,10 @@ class DailyAgent:
 
         file_summary = ", ".join(f"{f['path']} (+{f['added']}/-{f['deleted']})" for f in files[:15])
         prompt = (
-            f"Summarize the following git diff for repo '{repo}' in at most 3 short English bullet points "
-            "(max 400 characters total, focusing on what changed and any potential risks). "
-            "No intro or outro.\n\n"
+            f"You are Handler One delivering a tactical diff report for repo '{repo}'. "
+            "Summarize the git diff below in at most 3 short, calm, decisive English bullet points "
+            "(max 400 characters total: key changes made and any operational risks). "
+            "No filler, intro, or outro.\n\n"
             f"Files: {file_summary}\n\n"
             f"Diff:\n{diff_excerpt[:6000]}"
         )

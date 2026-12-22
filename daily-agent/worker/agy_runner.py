@@ -174,7 +174,7 @@ def _parse_stream_json_line(line: str) -> list[dict[str, Any]]:
     # Handle tool call/status hints
     if "tool" in event_kind or payload.get("tool_name") or payload.get("toolName"):
         tool_name = payload.get("tool_name") or payload.get("toolName") or payload.get("name") or "tool"
-        events.append({"type": "status", "message": f"Running tool: {tool_name}"[:300]})
+        events.append({"type": "status", "message": f"Executing tool: {tool_name}"[:300]})
         return events
 
     # Extract readable text snippets across common JSON streaming schemas
@@ -224,7 +224,7 @@ async def stream_agy_task(
     )
     yield {
         "type": "status",
-        "message": "Resuming agy session..." if is_revision else "Starting agy execution...",
+        "message": "Resuming coding unit session..." if is_revision else "Deploying coding unit...",
     }
 
     try:
@@ -299,19 +299,19 @@ async def stream_agy_task(
             await _terminate_process(proc)
             yield {
                 "type": "error",
-                "message": f"Task timed out after {hard_timeout} seconds.",
+                "message": f"Operation timed out after {hard_timeout} seconds.",
                 "exit_code": -1,
             }
             return
 
         returncode = await proc.wait()
         if returncode == 0:
-            yield {"type": "done", "exit_code": 0, "message": "agy execution completed."}
+            yield {"type": "done", "exit_code": 0, "message": "Coding unit completed operation."}
         else:
             yield {
                 "type": "error",
                 "exit_code": returncode,
-                "message": f"agy exited with code {returncode}.",
+                "message": f"Coding unit exited with code {returncode}.",
             }
     finally:
         for t in (stdout_task, stderr_task):

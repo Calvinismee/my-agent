@@ -161,13 +161,13 @@ class TaskActionButton(
         assert isinstance(bot, DailyAgentBot)
 
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         if self.action == "revise":
             await interaction.response.send_message(
-                "Reply directly in this thread with your revision instructions. "
-                "The bot will continue the `agy` session on the same branch.",
+                "Understood. Transmit your revision orders directly in this thread—"
+                "the coding unit will continue on the same branch.",
                 ephemeral=False,
             )
             return
@@ -179,7 +179,7 @@ class TaskActionButton(
                 result = await bot.worker.push_task(self.task_id)
             except CodingWorkerError as exc:
                 await interaction.followup.send(f"❌ Push failed: {exc.message}")
-                await bot.log_vps(f"❌ Push failed for task `{self.task_id}`: {exc.message}")
+                await bot.log_vps(f"❌ Push failed for unit task `{self.task_id}`: {exc.message}")
                 return
 
             if interaction.message is not None:
@@ -189,18 +189,18 @@ class TaskActionButton(
                     pass
 
             embed = discord.Embed(
-                title="✅ Branch Pushed Successfully",
+                title="✅ Authorization Confirmed — Branch Pushed",
                 color=discord.Color.green(),
             )
             embed.add_field(name="Repo", value=f"`{result['repo']}`", inline=True)
             embed.add_field(name="Branch", value=f"`{result['branch']}`", inline=True)
             embed.add_field(name="Commit", value=f"`{result['commit_sha']}`", inline=True)
             if result.get("warning"):
-                embed.add_field(name="Warning", value=str(result["warning"])[:1000], inline=False)
+                embed.add_field(name="Advisory", value=str(result["warning"])[:1000], inline=False)
 
             await interaction.followup.send(embed=embed)
             await bot.log_vps(
-                f"✅ Push succeeded: `{result['repo']}` branch `{result['branch']}` (`{result['commit_sha']}`)"
+                f"✅ Push confirmed — `{result['repo']}` branch `{result['branch']}` (`{result['commit_sha']}`). Standing by."
             )
             return
 
@@ -209,7 +209,7 @@ class TaskActionButton(
                 result = await bot.worker.discard_task(self.task_id)
             except CodingWorkerError as exc:
                 await interaction.followup.send(f"❌ Discard failed: {exc.message}")
-                await bot.log_vps(f"❌ Discard failed for task `{self.task_id}`: {exc.message}")
+                await bot.log_vps(f"❌ Discard failed for unit task `{self.task_id}`: {exc.message}")
                 return
 
             if interaction.message is not None:
@@ -219,9 +219,11 @@ class TaskActionButton(
                     pass
 
             await interaction.followup.send(
-                f"🗑️ Task discarded. Branch `{result['branch']}` was deleted and `{result['repo']}` was returned to `{result.get('base_branch', 'base')}`."
+                f"🗑️ Copy. Operation aborted—branch `{result['branch']}` removed and `{result['repo']}` restored to `{result.get('base_branch', 'base')}`."
             )
-            await bot.log_vps(f"🗑️ Discard succeeded: `{result['repo']}` branch `{result['branch']}`")
+            await bot.log_vps(
+                f"🗑️ Operation aborted — `{result['repo']}` branch `{result['branch']}` purged; repo lock released."
+            )
 
 
 def build_action_view(task_id: str) -> discord.ui.View:
@@ -248,13 +250,13 @@ def build_diff_embed(
     has_changes = bool(diff_data.get("has_changes", False))
 
     if had_error:
-        title = f"⚠️ Task Finished with Error — {repo}"
+        title = f"⚠️ Operation Report (Error) — {repo}"
         color = discord.Color.orange()
     elif has_changes:
-        title = f"📦 Diff Ready for Review — {repo}"
+        title = f"📦 Tactical Diff Report — {repo}"
         color = discord.Color.blue()
     else:
-        title = f"ℹ️ No File Changes — {repo}"
+        title = f"ℹ️ Operation Report (No Changes) — {repo}"
         color = discord.Color.light_grey()
 
     embed = discord.Embed(title=title[:256], color=color)
@@ -280,7 +282,7 @@ def build_diff_embed(
         )
 
     if summary:
-        embed.add_field(name="Summary", value=summary[:1024], inline=False)
+        embed.add_field(name="Tactical Summary", value=summary[:1024], inline=False)
 
     tail = diff_data.get("output_tail") or []
     if tail and not has_changes:
@@ -336,8 +338,10 @@ class DailyAgentBot(discord.Client):
         await super().close()
 
     async def on_ready(self) -> None:
-        logger.info("Bot online as %s (ID: %s)", self.user, self.user.id if self.user else "?")
-        await self.log_vps(f"🟢 Bot online as **{self.user}** (`daily-agent` v1 ready).")
+        logger.info("Handler One online as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+        await self.log_vps(
+            f"🟢 Handler One online as **{self.user}**. Para-RAID link established; standing by."
+        )
 
     async def log_vps(self, message: str) -> None:
         channel = self.get_channel(self.config.vps_logs_channel_id)
@@ -381,7 +385,7 @@ class DailyAgentBot(discord.Client):
         task_id = str(thread.id)
         start_ts = time.monotonic()
         last_edit = 0.0
-        latest_status = "Contacting worker..."
+        latest_status = "Establishing worker link..."
         tail: deque[str] = deque(maxlen=4)
         had_error = False
         error_message: str | None = None
@@ -389,11 +393,11 @@ class DailyAgentBot(discord.Client):
         active_repo = repo or "thread-repo"
 
         status_msg = await thread.send(
-            f"⏳ **Starting {'revision' if is_revision else 'task'}** (`{active_repo}`)\n"
+            f"⏳ **Acknowledged.** {'Resuming coding unit on' if is_revision else 'Deploying coding unit to'} `{active_repo}`...\n"
             f"Status: {latest_status}"
         )
         await self.log_vps(
-            f"▶️ {'Revision' if is_revision else 'New task'} started | "
+            f"▶️ {'Revision order' if is_revision else 'Operation'} dispatched | "
             f"repo: `{active_repo}` | thread: {thread.mention} (`{task_id}`)"
         )
 
@@ -405,7 +409,7 @@ class DailyAgentBot(discord.Client):
             last_edit = now
             elapsed = int(now - start_ts)
             body = (
-                f"⏳ **{'Revision' if is_revision else 'Task'} running** — `{active_repo}` (`{branch_name}`) • `{elapsed}s`\n"
+                f"⏳ **Unit active** — `{active_repo}` (`{branch_name}`) • `{elapsed}s`\n"
                 f"**Status:** {latest_status}"
             )
             if tail:
@@ -437,34 +441,38 @@ class DailyAgentBot(discord.Client):
                     tail.append(msg[:220])
                 elif evt_type == "error":
                     had_error = True
-                    error_message = msg or "An error occurred while running agy."
+                    error_message = msg or "An error occurred during coding unit execution."
                     latest_status = f"Error: {error_message[:150]}"
                     tail.append(f"[ERROR] {error_message[:200]}")
                 elif evt_type == "done":
-                    latest_status = msg or "agy execution finished."
+                    latest_status = msg or "Coding unit completed operation."
 
                 await maybe_edit_status(force=(evt_type in {"error", "done"}))
         except CodingWorkerError as exc:
             had_error = True
             error_message = exc.message
-            latest_status = f"Worker error: {exc.message[:150]}"
+            latest_status = f"Worker fault: {exc.message[:150]}"
             await maybe_edit_status(force=True)
             await self.log_vps(
-                f"❌ Worker error | thread: {thread.mention} | `{exc.message}`"
+                f"❌ Worker fault | thread: {thread.mention} | `{exc.message}`"
             )
             # If initial creation failed before a branch existed, stop cleanly without a diff card.
             if not is_revision and exc.status_code in {400, 404, 409}:
-                await status_msg.edit(content=f"❌ **Could not start task:** {exc.message}"[:DISCORD_MSG_LIMIT])
+                await status_msg.edit(
+                    content=f"❌ **Unable to deploy unit:** {exc.message}"[:DISCORD_MSG_LIMIT]
+                )
                 return
             if is_revision and exc.status_code in {404, 409}:
-                await status_msg.edit(content=f"⚠️ **Revision rejected:** {exc.message}"[:DISCORD_MSG_LIMIT])
+                await status_msg.edit(
+                    content=f"⚠️ **Revision order denied:** {exc.message}"[:DISCORD_MSG_LIMIT]
+                )
                 return
         except Exception as exc:  # pragma: no cover - defensive runtime guard
             had_error = True
             error_message = str(exc)
-            latest_status = f"Unexpected error: {error_message[:150]}"
+            latest_status = f"Unexpected fault: {error_message[:150]}"
             await maybe_edit_status(force=True)
-            await self.log_vps(f"❌ Unexpected exception in {thread.mention}: `{exc}`")
+            await self.log_vps(f"❌ Unexpected fault in {thread.mention}: `{exc}`")
 
         elapsed_total = int(time.monotonic() - start_ts)
         try:
@@ -472,19 +480,19 @@ class DailyAgentBot(discord.Client):
         except CodingWorkerError as exc:
             await status_msg.edit(
                 content=(
-                    f"{'⚠️' if had_error else '✅'} **Finished in `{elapsed_total}s`**\n"
-                    f"Failed to fetch diff: {exc.message}"
+                    f"{'⚠️' if had_error else '✅'} **Operation ended in `{elapsed_total}s`**\n"
+                    f"Unable to retrieve diff report: {exc.message}"
                 )[:DISCORD_MSG_LIMIT]
             )
-            await self.log_vps(f"⚠️ Failed to fetch diff for `{task_id}`: {exc.message}")
+            await self.log_vps(f"⚠️ Failed to retrieve diff for `{task_id}`: {exc.message}")
             return
 
         active_repo = str(diff_data.get("repo", active_repo))
         branch_name = str(diff_data.get("branch", branch_name))
         await status_msg.edit(
             content=(
-                f"{'⚠️' if had_error else '✅'} **{'Revision' if is_revision else 'Task'} finished** — "
-                f"`{active_repo}` (`{branch_name}`) in `{elapsed_total}s`"
+                f"{'⚠️' if had_error else '✅'} **{'Revision' if is_revision else 'Operation'} complete** — "
+                f"`{active_repo}` (`{branch_name}`) in `{elapsed_total}s`. Tactical report below."
             )[:DISCORD_MSG_LIMIT]
         )
 
@@ -516,9 +524,9 @@ class DailyAgentBot(discord.Client):
             await thread.send(embed=embed, view=view)
 
         await self.log_vps(
-            f"{'⚠️' if had_error else '✅'} Task finished | repo: `{active_repo}` | "
+            f"{'⚠️' if had_error else '✅'} Report logged | repo: `{active_repo}` | "
             f"branch: `{branch_name}` | +{diff_data.get('total_added', 0)}/-{diff_data.get('total_deleted', 0)} "
-            f"| duration: `{elapsed_total}s`"
+            f"| elapsed: `{elapsed_total}s`"
         )
 
     async def on_message(self, message: discord.Message) -> None:
@@ -556,8 +564,8 @@ class DailyAgentBot(discord.Client):
                     )
                 except Exception as exc:
                     logger.exception("LLM chat error")
-                    await message.reply(f"❌ Failed to call LLM: {exc}")
-                    await self.log_vps(f"❌ LLM error in `#daily-chat`: `{exc}`")
+                    await message.reply(f"❌ Relay fault—could not reach the LLM: {exc}")
+                    await self.log_vps(f"❌ LLM relay fault in `#daily-chat`: `{exc}`")
                     return
             for part in chunk_text(reply):
                 await message.reply(part)
@@ -573,14 +581,14 @@ class DailyAgentBot(discord.Client):
                 except CodingWorkerError as exc:
                     repo_list = f"(failed to list repos: {exc.message})"
                 await message.reply(
-                    "Specify the repo on the first line:\n"
-                    "```\nrepo: repo-name\ncoding instructions here\n```\n"
-                    f"Or use `/code`. Available repos: {repo_list}"
+                    "Understood, though I need the target repository on the first line:\n"
+                    "```\nrepo: repo-name\ninstructions here\n```\n"
+                    f"Or dispatch via `/code`. Available repos: {repo_list}"
                 )
                 return
 
             if not prompt:
-                await message.reply("Add task instructions after the `repo: ...` line.")
+                await message.reply("Please include your instructions after the `repo: ...` line.")
                 return
 
             thread = await message.create_thread(name=make_thread_name(repo, prompt))
@@ -617,66 +625,66 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         matched = [r for r in repos if lowered in r.lower()][:25]
         return [app_commands.Choice(name=r, value=r) for r in matched]
 
-    @bot.tree.command(name="code", description="Run a coding task with Antigravity CLI in a new thread.")
+    @bot.tree.command(name="code", description="Dispatch the coding unit with Antigravity CLI in a new thread.")
     @app_commands.describe(repo="Repository folder name in /workspace/projects", task="Coding instructions")
     @app_commands.autocomplete(repo=repo_autocomplete)
     async def code_command(interaction: discord.Interaction, repo: str, task: str) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         clean_task = task.strip()
         if not clean_task:
-            await interaction.response.send_message("Task instructions cannot be empty.", ephemeral=True)
+            await interaction.response.send_message("Order cannot be empty. Provide instructions for the unit.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             coding_channel = await bot.get_coding_channel()
             starter = await coding_channel.send(
-                f"🧵 **New task** — `{repo}`\n> {clean_task[:1500]}"
+                f"🧵 **Operation dispatched** — `{repo}`\n> {clean_task[:1500]}"
             )
             thread = await starter.create_thread(name=make_thread_name(repo, clean_task))
         except Exception as exc:
-            await interaction.followup.send(f"❌ Failed to create thread: {exc}", ephemeral=True)
+            await interaction.followup.send(f"❌ Failed to open operation thread: {exc}", ephemeral=True)
             return
 
         await interaction.followup.send(
-            f"Thread created: {thread.mention}",
+            f"Acknowledged. Dispatching the coding unit in {thread.mention}.",
             ephemeral=True,
         )
         bot.spawn_task(bot.run_coding_workflow(thread, repo, clean_task, is_revision=False))
 
-    @bot.tree.command(name="repos", description="List git repositories detected by the worker.")
+    @bot.tree.command(name="repos", description="List git repositories available to the worker.")
     async def repos_command(interaction: discord.Interaction) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             repos = await bot.worker.list_repos(use_cache=False)
         except CodingWorkerError as exc:
-            await interaction.followup.send(f"❌ Failed to list repos: {exc.message}", ephemeral=True)
+            await interaction.followup.send(f"❌ Failed to list repositories: {exc.message}", ephemeral=True)
             return
 
         if not repos:
-            await interaction.followup.send("No git repositories found in the worker workspace.", ephemeral=True)
+            await interaction.followup.send("No git repositories detected in the worker workspace.", ephemeral=True)
             return
         formatted = "\n".join(f"• `{r}`" for r in repos)
-        await interaction.followup.send(f"**Available repos ({len(repos)}):**\n{formatted}", ephemeral=True)
+        await interaction.followup.send(f"**Available repositories ({len(repos)}):**\n{formatted}", ephemeral=True)
 
     @bot.tree.command(name="worker-status", description="Check worker health and agy login status.")
     async def worker_status_command(interaction: discord.Interaction) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             data = await bot.worker.health()
         except CodingWorkerError as exc:
-            await interaction.followup.send(f"❌ Worker unreachable: {exc.message}", ephemeral=True)
+            await interaction.followup.send(f"❌ Worker link unreachable: {exc.message}", ephemeral=True)
             return
 
         auth_ok = bool(data.get("agy_auth_ok"))
@@ -685,13 +693,13 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         lock_text = ", ".join(f"`{k}` → `{v}`" for k, v in locks.items()) if locks else "None"
 
         embed = discord.Embed(
-            title="Worker Status",
+            title="Worker Diagnostics — Handler One",
             color=discord.Color.green() if auth_ok and ssh_ok else discord.Color.orange(),
         )
         embed.add_field(name="Workspace", value=f"`{data.get('workspace_root')}`", inline=False)
         embed.add_field(
             name="Antigravity CLI (`agy`)",
-            value=f"{'✅ Logged in' if auth_ok else '❌ Not logged in'}\n{str(data.get('agy_auth_message', ''))[:300]}",
+            value=f"{'✅ Operational (Logged in)' if auth_ok else '❌ Offline (Not logged in)'}\n{str(data.get('agy_auth_message', ''))[:300]}",
             inline=False,
         )
         embed.add_field(
@@ -715,12 +723,12 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
     @bot.tree.command(name="clear", description="Clear LLM conversation history for this channel.")
     async def clear_command(interaction: discord.Interaction) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         if interaction.channel_id is not None:
             bot.agent.clear_history(interaction.channel_id)
-        await interaction.response.send_message("🧹 Conversation history cleared for this channel.", ephemeral=True)
+        await interaction.response.send_message("🧹 Copy. Channel history cleared; standing by.", ephemeral=True)
 
     # --- Persistent custom instructions & memories (#daily-chat) ---
 
@@ -732,16 +740,16 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         text: str | None = None,
     ) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         if action == "view":
             current = bot.memory.get_custom_instructions()
             memories = bot.memory.list_memories()
-            embed = discord.Embed(title="Persistent Instructions", color=discord.Color.blurple())
+            embed = discord.Embed(title="Standing Orders & Memory", color=discord.Color.blurple())
             embed.add_field(
                 name="Custom Instructions",
-                value=current[:1000] if current else "(none set — using env default only)",
+                value=current[:1000] if current else "(none set — using Handler One default)",
                 inline=False,
             )
             if memories:
@@ -749,12 +757,12 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
                 if len(memories) > 15:
                     mem_lines.append(f"… and {len(memories) - 15} more.")
                 embed.add_field(
-                    name=f"Remembered Rules ({len(memories)})",
+                    name=f"Logged Directives ({len(memories)})",
                     value="\n".join(mem_lines)[:1024],
                     inline=False,
                 )
             else:
-                embed.add_field(name="Remembered Rules (0)", value="(none)", inline=False)
+                embed.add_field(name="Logged Directives (0)", value="(none)", inline=False)
             await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
@@ -765,21 +773,21 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
                 return
             bot.memory.set_custom_instructions(clean)
             await interaction.response.send_message(
-                f"✅ Saved persistent custom instructions ({len(clean)} chars).",
+                f"✅ Acknowledged. Standing instructions updated ({len(clean)} chars).",
                 ephemeral=True,
             )
-            await bot.log_vps("📝 Updated persistent `#daily-chat` custom instructions.")
+            await bot.log_vps("📝 Standing instructions for `#daily-chat` updated.")
             return
 
         bot.memory.clear_custom_instructions()
-        await interaction.response.send_message("🧹 Persistent custom instructions cleared.", ephemeral=True)
-        await bot.log_vps("🧹 Cleared persistent `#daily-chat` custom instructions.")
+        await interaction.response.send_message("🧹 Copy. Custom instructions cleared; reverting to default profile.", ephemeral=True)
+        await bot.log_vps("🧹 Custom instructions for `#daily-chat` cleared.")
 
     @bot.tree.command(name="remember", description="Save a persistent rule or preference for #daily-chat.")
     @app_commands.describe(text="Rule or fact the bot should always remember")
     async def remember_command(interaction: discord.Interaction, text: str) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         try:
@@ -789,7 +797,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             return
 
         await interaction.response.send_message(
-            f"💾 Remembered as **`#{entry.id}`**: {entry.text[:1500]}",
+            f"💾 Understood. Logged as directive **`#{entry.id}`**: {entry.text[:1500]}",
             ephemeral=True,
         )
 
@@ -797,25 +805,25 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
     @app_commands.describe(target="Memory ID (e.g. 1) or 'all'")
     async def forget_command(interaction: discord.Interaction, target: str) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         clean = target.strip().lower()
         if clean == "all":
             removed = bot.memory.clear_memories()
-            await interaction.response.send_message(f"🧹 Cleared {removed} remembered item(s).", ephemeral=True)
+            await interaction.response.send_message(f"🧹 Copy. Cleared {removed} logged directive(s).", ephemeral=True)
             return
 
         if clean.startswith("#"):
             clean = clean[1:]
         if not clean.isdigit():
-            await interaction.response.send_message("Use a numeric ID (e.g. `1`) or `all`.", ephemeral=True)
+            await interaction.response.send_message("Provide a numeric ID (e.g. `1`) or `all`.", ephemeral=True)
             return
 
         if bot.memory.delete_memory(int(clean)):
-            await interaction.response.send_message(f"🗑️ Forgot memory `#{clean}`.", ephemeral=True)
+            await interaction.response.send_message(f"🗑️ Copy. Removed directive `#{clean}`.", ephemeral=True)
         else:
-            await interaction.response.send_message(f"Memory `#{clean}` not found.", ephemeral=True)
+            await interaction.response.send_message(f"Directive `#{clean}` not found.", ephemeral=True)
 
     # --- Persistent global skills (shared by agy CLI and #daily-chat) ---
 
@@ -842,7 +850,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         name: str | None = None,
     ) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -851,12 +859,12 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             try:
                 skills = await bot.worker.list_skills(use_cache=False)
             except CodingWorkerError as exc:
-                await interaction.followup.send(f"❌ Failed to list skills: {exc.message}", ephemeral=True)
+                await interaction.followup.send(f"❌ Failed to retrieve skill catalog: {exc.message}", ephemeral=True)
                 return
 
             if not skills:
                 await interaction.followup.send(
-                    "No skills installed yet. Use `/learn` or `/learn-repo` to add some.",
+                    "No skills logged yet. Use `/learn` or `/learn-repo` to add procedures.",
                     ephemeral=True,
                 )
                 return
@@ -912,8 +920,8 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             await interaction.followup.send(f"❌ {exc.message}", ephemeral=True)
             return
 
-        await interaction.followup.send(f"🗑️ Deleted skill `{skill_name}`.", ephemeral=True)
-        await bot.log_vps(f"🗑️ Deleted global skill `{skill_name}`.")
+        await interaction.followup.send(f"🗑️ Copy. Removed skill `{skill_name}`.", ephemeral=True)
+        await bot.log_vps(f"🗑️ Global skill `{skill_name}` removed from catalog.")
 
     @bot.tree.command(name="learn-repo", description="Import SKILL.md skills from a git URL or local repo.")
     @app_commands.describe(
@@ -926,7 +934,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         branch: str | None = None,
     ) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         await interaction.response.defer(thinking=True)
@@ -934,14 +942,14 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             report = await bot.worker.import_skills_repo(source.strip(), branch=branch.strip() if branch else None)
         except CodingWorkerError as exc:
             await interaction.followup.send(f"❌ Skill import failed: {exc.message}")
-            await bot.log_vps(f"❌ Skill import failed from `{source}`: {exc.message}")
+            await bot.log_vps(f"❌ Skill import fault from `{source}`: {exc.message}")
             return
 
         imported = report.get("imported") or []
         skipped = report.get("skipped") or []
 
         embed = discord.Embed(
-            title=f"📚 Skill Import Complete ({len(imported)} imported)",
+            title=f"📚 Skill Import Report ({len(imported)} logged)",
             color=discord.Color.green() if imported else discord.Color.orange(),
         )
         embed.add_field(name="Source", value=f"`{report.get('source', source)}`", inline=False)
@@ -963,9 +971,9 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
                 skip_lines.append(f"… and {len(skipped) - 10} more.")
             embed.add_field(name=f"Skipped ({len(skipped)})", value="\n".join(skip_lines)[:1024], inline=False)
 
-        embed.set_footer(text="Skills are stored globally and active for both agy CLI and #daily-chat.")
+        embed.set_footer(text="Stored globally—active for both agy CLI and #daily-chat.")
         await interaction.followup.send(embed=embed)
-        await bot.log_vps(f"📚 Imported {len(imported)} skill(s) from `{source}` ({len(skipped)} skipped).")
+        await bot.log_vps(f"📚 Skill import complete — {len(imported)} logged from `{source}` ({len(skipped)} skipped).")
 
     @bot.tree.command(name="learn", description="Turn recent work or a note into a persistent global skill.")
     @app_commands.describe(
@@ -978,7 +986,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         name: str | None = None,
     ) -> None:
         if not bot.is_owner(interaction.user.id):
-            await interaction.response.send_message("Access denied.", ephemeral=True)
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
             return
 
         await interaction.response.defer(thinking=True)
@@ -1046,7 +1054,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             await interaction.followup.send(f"❌ Error while learning skill: {exc}")
             return
 
-        action_label = "Updated" if saved.get("overwritten") else "Learned"
+        action_label = "Updated" if saved.get("overwritten") else "Logged"
         embed = discord.Embed(
             title=f"🧠 Skill {action_label}: {saved['name']}",
             description=str(saved.get("description", ""))[:500],
@@ -1056,7 +1064,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         embed.add_field(name="Preview", value=f"```md\n{body_excerpt}\n```"[:1024], inline=False)
         embed.set_footer(text="Active globally for both agy CLI and #daily-chat (/skills to manage).")
         await interaction.followup.send(embed=embed)
-        await bot.log_vps(f"🧠 {action_label} global skill `{saved['name']}` via `/learn`.")
+        await bot.log_vps(f"🧠 Global skill `{saved['name']}` {action_label.lower()} via `/learn`.")
 
 
 def main() -> None:
