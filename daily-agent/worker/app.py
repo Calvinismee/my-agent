@@ -20,6 +20,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from worker.agy_runner import AgyRunConfig, check_agy_auth, stream_agy_task
+from worker.skills_manager import SkillsManager
 
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -31,12 +32,14 @@ def _env_str(name: str, default: str = "") -> str:
 
 
 WORKSPACE_ROOT = Path(_env_str("WORKSPACE_ROOT", "/workspace/projects"))
+SKILLS_DIR = Path(_env_str("SKILLS_DIR", "/root/.gemini/config/skills"))
 WORKER_SHARED_SECRET = _env_str("WORKER_SHARED_SECRET")
 GIT_SSH_KEY_PATH = Path(_env_str("GIT_SSH_KEY_PATH", "/run/secrets/git_ssh_key"))
 GIT_SSH_KNOWN_HOSTS_PATH = Path(_env_str("GIT_SSH_KNOWN_HOSTS_PATH", "/run/secrets/ssh_known_hosts"))
 GIT_AUTHOR_NAME = _env_str("GIT_AUTHOR_NAME", "Daily Agent Bot")
 GIT_AUTHOR_EMAIL = _env_str("GIT_AUTHOR_EMAIL", "daily-agent@localhost")
 AGY_CONFIG = AgyRunConfig.from_env()
+skills_manager = SkillsManager(SKILLS_DIR)
 
 if not WORKER_SHARED_SECRET:
     raise RuntimeError("WORKER_SHARED_SECRET is required in the worker container.")
@@ -67,6 +70,17 @@ class TaskRequest(BaseModel):
     repo: str = Field(default="", max_length=128)
     prompt: str = Field(..., min_length=1, max_length=16000)
     is_revision: bool = False
+
+
+class SkillSaveRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(..., min_length=1, max_length=500)
+    body: str = Field(..., min_length=1, max_length=100000)
+
+
+class SkillImportRequest(BaseModel):
+    source: str = Field(..., min_length=1, max_length=512)
+    branch: str | None = Field(default=None, max_length=128)
 
 
 async def require_secret(x_worker_secret: str | None = Header(default=None)) -> None:
@@ -108,6 +122,48 @@ def _git_base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+def _build_isolated_ssh_env(tmpdir: str) -> dict[str, str]:
+    """Copy the mounted SSH key into a temporary 0600 file and return git env."""
+    if not GIT_SSH_KEY_PATH.is_file():
+        raise HTTPException(
+            status_code=500,
+            detail=f"SSH key not found at {GIT_SSH_KEY_PATH}. Check the worker volume mount.",
+        )
+    tmp_key = Path(tmpdir) / "id_key"
+    shutil.copyfile(GIT_SSH_KEY_PATH, tmp_key)
+    os.chmod(tmp_key, 0o600)
+
+    ssh_parts = [
+        "ssh",
+        "-i",
+        str(tmp_key),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+    ]
+    if GIT_SSH_KNOWN_HOSTS_PATH.is_file():
+        ssh_parts.extend(
+            [
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                f"UserKnownHostsFile={GIT_SSH_KNOWN_HOSTS_PATH}",
+            ]
+        )
+    else:
+        tmp_known = Path(tmpdir) / "known_hosts"
+        ssh_parts.extend(
+            [
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                f"UserKnownHostsFile={tmp_known}",
+            ]
+        )
+    return _git_base_env({"GIT_SSH_COMMAND": shlex.join(ssh_parts)})
 
 
 async def _run_git(
@@ -169,6 +225,7 @@ async def health() -> dict[str, Any]:
         "known_hosts_mounted": GIT_SSH_KNOWN_HOSTS_PATH.is_file(),
         "active_locks": locks,
         "tracked_tasks": total_tasks,
+        "skills_count": len(skills_manager.list_skills()),
     }
 
 
@@ -452,40 +509,7 @@ async def push_task(task_id: str) -> dict[str, Any]:
         commit_sha = sha_out.strip() if rc == 0 else "unknown"
 
         with tempfile.TemporaryDirectory(prefix="daily-agent-ssh-") as tmpdir:
-            tmp_key = Path(tmpdir) / "id_key"
-            shutil.copyfile(GIT_SSH_KEY_PATH, tmp_key)
-            os.chmod(tmp_key, 0o600)
-
-            ssh_parts = [
-                "ssh",
-                "-i",
-                str(tmp_key),
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "BatchMode=yes",
-            ]
-            if GIT_SSH_KNOWN_HOSTS_PATH.is_file():
-                ssh_parts.extend(
-                    [
-                        "-o",
-                        "StrictHostKeyChecking=yes",
-                        "-o",
-                        f"UserKnownHostsFile={GIT_SSH_KNOWN_HOSTS_PATH}",
-                    ]
-                )
-            else:
-                tmp_known = Path(tmpdir) / "known_hosts"
-                ssh_parts.extend(
-                    [
-                        "-o",
-                        "StrictHostKeyChecking=accept-new",
-                        "-o",
-                        f"UserKnownHostsFile={tmp_known}",
-                    ]
-                )
-
-            push_env = _git_base_env({"GIT_SSH_COMMAND": shlex.join(ssh_parts)})
+            push_env = _build_isolated_ssh_env(tmpdir)
             rc, push_out, push_err = await _run_git(
                 repo_path,
                 ["push", "-u", "origin", state.branch],
@@ -567,3 +591,80 @@ async def discard_task(task_id: str) -> dict[str, Any]:
         "branch": state.branch,
         "base_branch": state.base_branch,
     }
+
+
+@app.get("/skills", dependencies=[Depends(require_secret)])
+async def list_skills() -> dict[str, Any]:
+    return {"skills": skills_manager.list_skills()}
+
+
+@app.get("/skills/{name}", dependencies=[Depends(require_secret)])
+async def get_skill(name: str) -> dict[str, Any]:
+    try:
+        return skills_manager.get_skill(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/skills", dependencies=[Depends(require_secret)])
+async def save_skill(req: SkillSaveRequest) -> dict[str, Any]:
+    try:
+        return skills_manager.save_skill(req.name, req.description, req.body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/skills/{name}", dependencies=[Depends(require_secret)])
+async def delete_skill(name: str) -> dict[str, Any]:
+    try:
+        deleted = skills_manager.delete_skill(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Skill '{name}' not found.")
+    return {"status": "deleted", "name": name}
+
+
+@app.post("/skills/import", dependencies=[Depends(require_secret)])
+async def import_skills(req: SkillImportRequest) -> dict[str, Any]:
+    source = req.source.strip()
+    if not source or source.startswith("-"):
+        raise HTTPException(status_code=400, detail="Invalid skill import source.")
+
+    branch = req.branch.strip() if req.branch else None
+    if branch and branch.startswith("-"):
+        raise HTTPException(status_code=400, detail="Invalid branch name.")
+
+    # Case 1: existing local git repo under WORKSPACE_ROOT
+    if REPO_NAME_RE.match(source) and ".." not in source:
+        repo_path = _resolve_repo(source)
+        result = skills_manager.import_from_directory(repo_path)
+        return {"source": source, **result}
+
+    # Case 2: remote git URL (HTTPS / HTTP / SSH)
+    is_https = source.startswith(("https://", "http://"))
+    is_ssh = source.startswith(("git@", "ssh://"))
+    if not (is_https or is_ssh):
+        raise HTTPException(
+            status_code=400,
+            detail="Source must be a repo name in /workspace/projects or an http(s)/ssh git URL.",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="daily-agent-skills-") as tmpdir:
+        clone_dir = Path(tmpdir) / "repo"
+        clone_env = _build_isolated_ssh_env(tmpdir) if is_ssh else _git_base_env()
+        args = ["clone", "--depth", "1"]
+        if branch:
+            args.extend(["--branch", branch])
+        args.extend(["--", source, str(clone_dir)])
+
+        rc, out, err = await _run_git(Path(tmpdir), args, env=clone_env, timeout=90)
+        if rc != 0:
+            raise HTTPException(
+                status_code=502,
+                detail=f"git clone failed: {(err or out).strip()[:800]}",
+            )
+        result = skills_manager.import_from_directory(clone_dir)
+        return {"source": source, **result}

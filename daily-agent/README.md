@@ -64,10 +64,27 @@ Make sure all repos live under `HOST_PROJECTS_DIR` (default `/workspace/projects
 
 ### 9Router Setup
 
-1. Attach a domain in Dokploy's **Domains** tab to service **`9router`** on port **`20128`** (or uncomment the `127.0.0.1:20128:20128` port mapping in `docker-compose.yml` and use an SSH tunnel).
-2. Log in to the 9Router dashboard with `NINE_ROUTER_INITIAL_PASSWORD` and change your password.
-3. Link your upstream providers under **Providers** and generate a gateway API key.
-4. Set `LLM_API_KEY` (the 9Router gateway key) and `LLM_MODEL` (your configured model/combo ID) in Dokploy's **Environment** tab, then redeploy `bot`.
+#### Access the Dashboard
+
+- **Option A — Dokploy Domains tab:** Attach a domain in Dokploy's **Domains** tab to service **`9router`** on port **`20128`**, save, and click **Deploy**.
+- **Option B — SSH Tunnel (no public URL):**
+  1. Uncomment the localhost port mapping under `9router` in `docker-compose.yml`:
+     ```yaml
+     ports:
+       - "127.0.0.1:20128:20128"
+     ```
+  2. Push your changes and click **Deploy** in Dokploy.
+  3. On your local machine, open the tunnel:
+     ```bash
+     ssh -L 20128:127.0.0.1:20128 root@<YOUR_VPS_IP>
+     ```
+  4. Open `http://localhost:20128` in your browser while the SSH session stays open.
+
+#### Configure 9Router
+
+1. Log in to the dashboard with `NINE_ROUTER_INITIAL_PASSWORD` (fallback: `change_me_now` if unset), then change your password.
+2. Link your upstream providers under **Providers** and generate a gateway API key.
+3. Set `LLM_API_KEY` (the 9Router gateway key) and `LLM_MODEL` (your configured model/combo ID) in Dokploy's **Environment** tab, then redeploy `bot`.
 
 ## 4. First-Time Antigravity CLI (`agy`) Login
 
@@ -95,6 +112,65 @@ Run `/worker-status` in Discord to confirm `Antigravity CLI` shows `Logged in` a
   - **`Revise`**: Reply directly in the same thread with follow-up instructions; `agy` continues the session on the same branch.
   - **`Discard`**: Runs `git reset --hard`, `git clean -fd`, checks back out to the base branch, deletes the temporary branch, and releases the repo lock.
 - **Other commands:** `/repos`, `/worker-status`, `/clear`.
+
+### Persistent Instructions & Memories (`#daily-chat`)
+
+Stored on the `bot_data` Docker volume (`/app/data/instructions.json`), so they persist across restarts and `/clear`:
+
+- **`/instructions view | set | clear`**: View, replace, or clear persistent custom instructions for `#daily-chat`.
+- **`/remember <text>`**: Add a persistent rule or preference (assigned a `#id`).
+- **`/forget <id | all>`**: Remove a single remembered rule or clear them all.
+
+### Learning & Importing Global Skills (`agy` + `#daily-chat`)
+
+Skills are stored in Antigravity CLI's global skills directory (`/root/.gemini/config/skills/<name>/SKILL.md`, persisted in the `agy_gemini` volume) and exposed to `#daily-chat` through the worker's internal API:
+
+- **`/learn-repo <source> [branch]`**: Import all `SKILL.md` skills from a git HTTPS/SSH URL or an existing repo name under `/workspace/projects`.
+- **`/learn [note] [name]`**: Distill a reusable `SKILL.md` from the current coding thread (messages + diff), recent `#daily-chat` history, or a direct note.
+- **`/skills list | view | delete [name]`**: Manage installed skills (with autocomplete).
+- **Using a skill in `#daily-chat`**: Mention `/<skill-name>`, `$<skill-name>`, or `skill:<skill-name>` in your message to inject that skill's full instructions for the turn. (`agy` discovers all global skills automatically.)
+
+## 6. Backup & VPS Migration (Cloudflare R2 via Dokploy)
+
+All persistent state lives in 4 named Docker volumes (`bot_data`, `agy_gemini`, `agy_config`, `nine_router_data`). Use Dokploy's built-in **Volume Backups** to send snapshots directly to Cloudflare R2.
+
+### 1. Create an R2 Bucket & API Token
+
+1. In Cloudflare Dashboard, create a **private R2 bucket** (e.g. `daily-agent-backups`).
+2. Go to **R2 → Manage R2 API Tokens → Create API Token**.
+3. Grant **Object Read & Write** scoped to that bucket.
+4. Save the **Access Key ID**, **Secret Access Key**, and **S3 Endpoint** (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`).
+
+### 2. Add R2 as an S3 Destination in Dokploy
+
+1. Go to **Dokploy → Settings → S3 Destinations → Add S3 Destination**.
+2. Fill in:
+   - **Provider**: `Cloudflare R2` (or S3-compatible)
+   - **Access Key / Secret Key**: from step 1
+   - **Bucket**: your bucket name
+   - **Region**: `auto`
+   - **Endpoint**: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
+3. Click **Test Connection** and save.
+
+### 3. Schedule Volume Backups
+
+Open your Compose service → **Volume Backups** tab, and add a daily backup (e.g. cron `0 3 * * *`, Keep Latest Count `7`–`14`) for each volume (Dokploy prefixes volume names with the app name, e.g. `<app>_bot_data`):
+
+| Volume Name | Service | Mount Path | Contents |
+| :--- | :--- | :--- | :--- |
+| `bot_data` | `bot` | `/app/data` | `/instructions` & `/remember` data (`instructions.json`) |
+| `agy_gemini` | `worker` | `/root/.gemini` | Global skills (`/learn`, `/learn-repo`) & `agy` auth |
+| `agy_config` | `worker` | `/root/.config` | `agy` CLI config |
+| `nine_router_data` | `9router` | `/app/data` | 9Router providers, API keys, combos, and password |
+
+> Keep your `.env` values in a password manager. Do **not** back up `/opt/daily-agent/secrets/id_ed25519` to R2 — generate a fresh deploy key on the new VPS instead. Your project repos already live on GitHub/GitLab.
+
+### 4. Restore on a New VPS
+
+1. Deploy the Compose service in Dokploy with your saved `.env` values.
+2. Add the same R2 S3 Destination in Dokploy and restore all 4 volumes from **Volume Backups**.
+3. Generate a new SSH key at `/opt/daily-agent/secrets/id_ed25519`, add the `.pub` key to GitHub/GitLab, and clone your repos into `/workspace/projects`.
+4. Restart the stack and verify with `/worker-status`, `/skills list`, and `/instructions view`.
 
 ## v1 Operational Notes
 

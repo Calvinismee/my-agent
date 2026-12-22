@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     environment:
       WORKSPACE_ROOT: /workspace/projects
+      SKILLS_DIR: /root/.gemini/config/skills
       WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET}
       AGY_BIN: ${AGY_BIN:-agy}
       AGY_MODEL: ${AGY_MODEL:-}
@@ -71,6 +72,9 @@ services:
       WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET}
       DEFAULT_REPO: ${DEFAULT_REPO:-}
       TASK_TIMEOUT_SECONDS: ${TASK_TIMEOUT_SECONDS:-600}
+      BOT_DATA_DIR: /app/data
+    volumes:
+      - bot_data:/app/data
     extra_hosts:
       # Allows the bot container to reach 9router running on the VPS host
       - "host.docker.internal:host-gateway"
@@ -81,6 +85,7 @@ volumes:
   agy_gemini:
   agy_config:
   nine_router_data:
+  bot_data:
 
 networks:
   daily_agent_net:

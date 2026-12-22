@@ -6,13 +6,15 @@ import logging
 import re
 import time
 from collections import deque
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
 
 from agent import DailyAgent
 from config import BotConfig
+from memory import MemoryStore
 from tools.coding_agent import CodingAgentClient, CodingWorkerError
 
 logging.basicConfig(
@@ -22,8 +24,26 @@ logging.basicConfig(
 logger = logging.getLogger("daily-agent")
 
 REPO_PREFIX_RE = re.compile(r"^repo\s*:\s*([A-Za-z0-9._-]+)\s*$", re.IGNORECASE)
+SKILL_MENTION_RE = re.compile(r"(?:^|\s)(?:/|\$|skill:)([a-z0-9][a-z0-9_-]{0,63})\b", re.IGNORECASE)
 DISCORD_MSG_LIMIT = 1950
 STATUS_EDIT_INTERVAL = 2.5
+
+
+def find_referenced_skills(content: str, skills_catalog: list[dict[str, Any]], limit: int = 2) -> list[str]:
+    if not skills_catalog:
+        return []
+    known = {str(item["name"]).lower(): str(item["name"]) for item in skills_catalog if item.get("name")}
+    matched: list[str] = []
+    seen: set[str] = set()
+    for m in SKILL_MENTION_RE.finditer(content):
+        key = m.group(1).lower()
+        canonical = known.get(key)
+        if canonical and canonical not in seen:
+            seen.add(canonical)
+            matched.append(canonical)
+            if len(matched) >= limit:
+                break
+    return matched
 
 
 def chunk_text(text: str, limit: int = DISCORD_MSG_LIMIT) -> list[str]:
@@ -281,7 +301,8 @@ class DailyAgentBot(discord.Client):
 
         self.config = config
         self.tree = app_commands.CommandTree(self)
-        self.agent = DailyAgent(config)
+        self.memory = MemoryStore(Path(config.bot_data_dir))
+        self.agent = DailyAgent(config, self.memory)
         self.worker = CodingAgentClient(
             base_url=config.worker_url,
             shared_secret=config.worker_shared_secret,
@@ -510,11 +531,29 @@ class DailyAgentBot(discord.Client):
         if not content:
             return
 
-        # 1) #daily-chat — pure OpenAI-compatible chat (no tool calling)
+        # 1) #daily-chat — pure OpenAI-compatible chat with persistent memory & optional skills
         if message.channel.id == self.config.daily_chat_channel_id:
             async with message.channel.typing():
+                skills_catalog: list[dict[str, Any]] = []
+                active_skills: list[dict[str, Any]] = []
                 try:
-                    reply = await self.agent.chat(message.channel.id, content)
+                    skills_catalog = await self.worker.list_skills(use_cache=True)
+                    for skill_name in find_referenced_skills(content, skills_catalog, limit=2):
+                        try:
+                            active_skills.append(await self.worker.get_skill(skill_name))
+                        except CodingWorkerError:
+                            continue
+                except CodingWorkerError:
+                    # Keep #daily-chat working even if worker is restarting
+                    skills_catalog = []
+
+                try:
+                    reply = await self.agent.chat(
+                        message.channel.id,
+                        content,
+                        skills_catalog=skills_catalog,
+                        active_skills=active_skills,
+                    )
                 except Exception as exc:
                     logger.exception("LLM chat error")
                     await message.reply(f"❌ Failed to call LLM: {exc}")
@@ -665,6 +704,11 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             value="✅ Yes" if data.get("known_hosts_mounted") else "ℹ️ Optional (accept-new)",
             inline=True,
         )
+        embed.add_field(
+            name="Installed Skills",
+            value=f"`{data.get('skills_count', 0)}`",
+            inline=True,
+        )
         embed.add_field(name="Active Repo Locks", value=lock_text[:1000], inline=False)
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -677,6 +721,342 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         if interaction.channel_id is not None:
             bot.agent.clear_history(interaction.channel_id)
         await interaction.response.send_message("🧹 Conversation history cleared for this channel.", ephemeral=True)
+
+    # --- Persistent custom instructions & memories (#daily-chat) ---
+
+    @bot.tree.command(name="instructions", description="View, set, or clear persistent #daily-chat custom instructions.")
+    @app_commands.describe(action="Action to perform", text="New instructions text (required for 'set')")
+    async def instructions_command(
+        interaction: discord.Interaction,
+        action: Literal["view", "set", "clear"],
+        text: str | None = None,
+    ) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        if action == "view":
+            current = bot.memory.get_custom_instructions()
+            memories = bot.memory.list_memories()
+            embed = discord.Embed(title="Persistent Instructions", color=discord.Color.blurple())
+            embed.add_field(
+                name="Custom Instructions",
+                value=current[:1000] if current else "(none set — using env default only)",
+                inline=False,
+            )
+            if memories:
+                mem_lines = [f"`#{m.id}` {m.text}" for m in memories[:15]]
+                if len(memories) > 15:
+                    mem_lines.append(f"… and {len(memories) - 15} more.")
+                embed.add_field(
+                    name=f"Remembered Rules ({len(memories)})",
+                    value="\n".join(mem_lines)[:1024],
+                    inline=False,
+                )
+            else:
+                embed.add_field(name="Remembered Rules (0)", value="(none)", inline=False)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        if action == "set":
+            clean = (text or "").strip()
+            if not clean:
+                await interaction.response.send_message("Provide `text` when using `action: set`.", ephemeral=True)
+                return
+            bot.memory.set_custom_instructions(clean)
+            await interaction.response.send_message(
+                f"✅ Saved persistent custom instructions ({len(clean)} chars).",
+                ephemeral=True,
+            )
+            await bot.log_vps("📝 Updated persistent `#daily-chat` custom instructions.")
+            return
+
+        bot.memory.clear_custom_instructions()
+        await interaction.response.send_message("🧹 Persistent custom instructions cleared.", ephemeral=True)
+        await bot.log_vps("🧹 Cleared persistent `#daily-chat` custom instructions.")
+
+    @bot.tree.command(name="remember", description="Save a persistent rule or preference for #daily-chat.")
+    @app_commands.describe(text="Rule or fact the bot should always remember")
+    async def remember_command(interaction: discord.Interaction, text: str) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        try:
+            entry = bot.memory.add_memory(text)
+        except ValueError as exc:
+            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+            return
+
+        await interaction.response.send_message(
+            f"💾 Remembered as **`#{entry.id}`**: {entry.text[:1500]}",
+            ephemeral=True,
+        )
+
+    @bot.tree.command(name="forget", description="Delete a remembered rule by ID, or 'all' to clear them.")
+    @app_commands.describe(target="Memory ID (e.g. 1) or 'all'")
+    async def forget_command(interaction: discord.Interaction, target: str) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        clean = target.strip().lower()
+        if clean == "all":
+            removed = bot.memory.clear_memories()
+            await interaction.response.send_message(f"🧹 Cleared {removed} remembered item(s).", ephemeral=True)
+            return
+
+        if clean.startswith("#"):
+            clean = clean[1:]
+        if not clean.isdigit():
+            await interaction.response.send_message("Use a numeric ID (e.g. `1`) or `all`.", ephemeral=True)
+            return
+
+        if bot.memory.delete_memory(int(clean)):
+            await interaction.response.send_message(f"🗑️ Forgot memory `#{clean}`.", ephemeral=True)
+        else:
+            await interaction.response.send_message(f"Memory `#{clean}` not found.", ephemeral=True)
+
+    # --- Persistent global skills (shared by agy CLI and #daily-chat) ---
+
+    async def skill_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        if not bot.is_owner(interaction.user.id):
+            return []
+        try:
+            skills = await bot.worker.list_skills(use_cache=True)
+        except CodingWorkerError:
+            return []
+        lowered = current.lower().strip()
+        matched = [str(s["name"]) for s in skills if lowered in str(s["name"]).lower()][:25]
+        return [app_commands.Choice(name=name, value=name) for name in matched]
+
+    @bot.tree.command(name="skills", description="List, view, or delete learned/imported global skills.")
+    @app_commands.describe(action="Action to perform", name="Skill name (required for view/delete)")
+    @app_commands.autocomplete(name=skill_autocomplete)
+    async def skills_command(
+        interaction: discord.Interaction,
+        action: Literal["list", "view", "delete"],
+        name: str | None = None,
+    ) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        if action == "list":
+            try:
+                skills = await bot.worker.list_skills(use_cache=False)
+            except CodingWorkerError as exc:
+                await interaction.followup.send(f"❌ Failed to list skills: {exc.message}", ephemeral=True)
+                return
+
+            if not skills:
+                await interaction.followup.send(
+                    "No skills installed yet. Use `/learn` or `/learn-repo` to add some.",
+                    ephemeral=True,
+                )
+                return
+
+            lines = [
+                f"• **`{s['name']}`** — {str(s.get('description', ''))[:120]}"
+                for s in skills[:30]
+            ]
+            header = f"**Installed Skills ({len(skills)}):** *(shared with `agy` CLI and `#daily-chat`)*"
+            if len(skills) > 30:
+                lines.append(f"… and {len(skills) - 30} more.")
+            for part in chunk_text(header + "\n" + "\n".join(lines)):
+                await interaction.followup.send(part, ephemeral=True)
+            return
+
+        skill_name = (name or "").strip()
+        if not skill_name:
+            await interaction.followup.send(f"Provide `name` when using `action: {action}`.", ephemeral=True)
+            return
+
+        if action == "view":
+            try:
+                data = await bot.worker.get_skill(skill_name)
+            except CodingWorkerError as exc:
+                await interaction.followup.send(f"❌ {exc.message}", ephemeral=True)
+                return
+
+            content = str(data.get("content", ""))
+            files = data.get("files") or []
+            embed = discord.Embed(
+                title=f"Skill: {data.get('name', skill_name)}",
+                description=str(data.get("description", ""))[:400],
+                color=discord.Color.teal(),
+            )
+            embed.add_field(
+                name=f"Files ({len(files)})",
+                value=", ".join(f"`{f}`" for f in files[:20]) or "`SKILL.md`",
+                inline=False,
+            )
+            if len(content) <= 1700:
+                await interaction.followup.send(embed=embed, content=f"```md\n{content}\n```", ephemeral=True)
+            else:
+                file_obj = discord.File(
+                    fp=io.BytesIO(content.encode("utf-8", errors="replace")),
+                    filename=f"{skill_name}-SKILL.md",
+                )
+                await interaction.followup.send(embed=embed, file=file_obj, ephemeral=True)
+            return
+
+        try:
+            await bot.worker.delete_skill(skill_name)
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ {exc.message}", ephemeral=True)
+            return
+
+        await interaction.followup.send(f"🗑️ Deleted skill `{skill_name}`.", ephemeral=True)
+        await bot.log_vps(f"🗑️ Deleted global skill `{skill_name}`.")
+
+    @bot.tree.command(name="learn-repo", description="Import SKILL.md skills from a git URL or local repo.")
+    @app_commands.describe(
+        source="Git HTTPS/SSH URL or repo folder name in /workspace/projects",
+        branch="Optional branch to clone",
+    )
+    async def learn_repo_command(
+        interaction: discord.Interaction,
+        source: str,
+        branch: str | None = None,
+    ) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            report = await bot.worker.import_skills_repo(source.strip(), branch=branch.strip() if branch else None)
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ Skill import failed: {exc.message}")
+            await bot.log_vps(f"❌ Skill import failed from `{source}`: {exc.message}")
+            return
+
+        imported = report.get("imported") or []
+        skipped = report.get("skipped") or []
+
+        embed = discord.Embed(
+            title=f"📚 Skill Import Complete ({len(imported)} imported)",
+            color=discord.Color.green() if imported else discord.Color.orange(),
+        )
+        embed.add_field(name="Source", value=f"`{report.get('source', source)}`", inline=False)
+
+        if imported:
+            imp_lines = [
+                f"• `{item['name']}`" + (" *(updated)*" if item.get("overwritten") else "")
+                for item in imported[:25]
+            ]
+            if len(imported) > 25:
+                imp_lines.append(f"… and {len(imported) - 25} more.")
+            embed.add_field(name="Imported", value="\n".join(imp_lines)[:1024], inline=False)
+        else:
+            embed.add_field(name="Imported", value="No valid `SKILL.md` files found.", inline=False)
+
+        if skipped:
+            skip_lines = [f"• `{item['path']}` ({item['reason']})" for item in skipped[:10]]
+            if len(skipped) > 10:
+                skip_lines.append(f"… and {len(skipped) - 10} more.")
+            embed.add_field(name=f"Skipped ({len(skipped)})", value="\n".join(skip_lines)[:1024], inline=False)
+
+        embed.set_footer(text="Skills are stored globally and active for both agy CLI and #daily-chat.")
+        await interaction.followup.send(embed=embed)
+        await bot.log_vps(f"📚 Imported {len(imported)} skill(s) from `{source}` ({len(skipped)} skipped).")
+
+    @bot.tree.command(name="learn", description="Turn recent work or a note into a persistent global skill.")
+    @app_commands.describe(
+        note="What the bot should learn (or extra focus when learning from a thread/chat)",
+        name="Optional lowercase-kebab-case skill name",
+    )
+    async def learn_command(
+        interaction: discord.Interaction,
+        note: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        context_parts: list[str] = []
+        channel = interaction.channel
+
+        # 1) Inside a #coding-agent thread: gather recent thread messages + diff (if available)
+        if isinstance(channel, discord.Thread) and channel.parent_id == bot.config.coding_agent_channel_id:
+            try:
+                thread_lines: list[str] = []
+                async for msg in channel.history(limit=15, oldest_first=False):
+                    if msg.content.strip():
+                        author = "Bot" if msg.author.bot else "Owner"
+                        thread_lines.append(f"{author}: {msg.content.strip()[:500]}")
+                if thread_lines:
+                    thread_lines.reverse()
+                    context_parts.append("Thread conversation:\n" + "\n".join(thread_lines))
+            except discord.HTTPException:
+                pass
+
+            try:
+                diff_data = await bot.worker.get_diff(str(channel.id))
+                diff_excerpt = str(diff_data.get("diff_text", ""))[:5000]
+                if diff_excerpt.strip():
+                    context_parts.append(
+                        f"Repo: {diff_data.get('repo', 'unknown')}\nDiff excerpt:\n{diff_excerpt}"
+                    )
+            except CodingWorkerError:
+                pass
+
+        # 2) Inside #daily-chat: gather recent LLM history
+        elif interaction.channel_id == bot.config.daily_chat_channel_id:
+            history = bot.agent.get_history(interaction.channel_id)
+            if history:
+                hist_lines = [f"{m['role']}: {m['content'][:600]}" for m in history[-12:]]
+                context_parts.append("Recent chat:\n" + "\n".join(hist_lines))
+
+        clean_note = (note or "").strip()
+        if not context_parts and not clean_note:
+            await interaction.followup.send(
+                "Provide a `note` describing what to learn, or run `/learn` inside `#daily-chat` or a coding thread."
+            )
+            return
+
+        context_text = "\n\n".join(context_parts) if context_parts else clean_note
+        try:
+            synthesized = await bot.agent.synthesize_skill(
+                context_text,
+                requested_name=name.strip() if name else None,
+                user_note=clean_note or None,
+            )
+            saved = await bot.worker.save_skill(
+                synthesized["name"],
+                synthesized["description"],
+                synthesized["body"],
+            )
+        except ValueError as exc:
+            await interaction.followup.send(f"❌ Could not create skill: {exc}")
+            return
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ Failed to save skill to worker: {exc.message}")
+            return
+        except Exception as exc:
+            logger.exception("Error synthesizing skill")
+            await interaction.followup.send(f"❌ Error while learning skill: {exc}")
+            return
+
+        action_label = "Updated" if saved.get("overwritten") else "Learned"
+        embed = discord.Embed(
+            title=f"🧠 Skill {action_label}: {saved['name']}",
+            description=str(saved.get("description", ""))[:500],
+            color=discord.Color.green(),
+        )
+        body_excerpt = synthesized["body"][:900]
+        embed.add_field(name="Preview", value=f"```md\n{body_excerpt}\n```"[:1024], inline=False)
+        embed.set_footer(text="Active globally for both agy CLI and #daily-chat (/skills to manage).")
+        await interaction.followup.send(embed=embed)
+        await bot.log_vps(f"🧠 {action_label} global skill `{saved['name']}` via `/learn`.")
 
 
 def main() -> None:

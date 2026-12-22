@@ -47,6 +47,9 @@ class CodingAgentClient:
         self._repos_cache: list[str] = []
         self._repos_cached_at: float = 0.0
         self._repos_cache_ttl: float = 15.0
+        self._skills_cache: list[dict[str, Any]] = []
+        self._skills_cached_at: float = 0.0
+        self._skills_cache_ttl: float = 15.0
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -152,3 +155,48 @@ class CodingAgentClient:
 
     async def discard_task(self, task_id: str) -> dict[str, Any]:
         return await self._request_json("POST", f"/tasks/{task_id}/discard")
+
+    def _invalidate_skills_cache(self) -> None:
+        self._skills_cache = []
+        self._skills_cached_at = 0.0
+
+    async def list_skills(self, *, use_cache: bool = True) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if use_cache and self._skills_cache and (now - self._skills_cached_at) < self._skills_cache_ttl:
+            return list(self._skills_cache)
+
+        data = await self._request_json("GET", "/skills")
+        skills = [item for item in data.get("skills", []) if isinstance(item, dict) and item.get("name")]
+        self._skills_cache = skills
+        self._skills_cached_at = now
+        return list(skills)
+
+    async def get_skill(self, name: str) -> dict[str, Any]:
+        return await self._request_json("GET", f"/skills/{name}")
+
+    async def save_skill(self, name: str, description: str, body: str) -> dict[str, Any]:
+        result = await self._request_json(
+            "POST",
+            "/skills",
+            json={"name": name, "description": description, "body": body},
+        )
+        self._invalidate_skills_cache()
+        return result
+
+    async def import_skills_repo(self, source: str, *, branch: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"source": source}
+        if branch:
+            payload["branch"] = branch
+        result = await self._request_json(
+            "POST",
+            "/skills/import",
+            json=payload,
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
+        )
+        self._invalidate_skills_cache()
+        return result
+
+    async def delete_skill(self, name: str) -> dict[str, Any]:
+        result = await self._request_json("DELETE", f"/skills/{name}")
+        self._invalidate_skills_cache()
+        return result

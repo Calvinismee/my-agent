@@ -55,6 +55,7 @@ class BotConfig:
     worker_shared_secret: str
     default_repo: str | None
     task_timeout_seconds: int
+    bot_data_dir: str
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -110,6 +111,7 @@ class BotConfig:
         worker_url = (os.getenv("WORKER_URL", "").strip() or "http://worker:8000").rstrip("/")
         worker_shared_secret = require_str("WORKER_SHARED_SECRET")
         default_repo = os.getenv("DEFAULT_REPO", "").strip() or None
+        bot_data_dir = os.getenv("BOT_DATA_DIR", "").strip() or "/app/data"
 
         config = cls(
             discord_token=discord_token,
@@ -128,6 +130,7 @@ class BotConfig:
             worker_shared_secret=worker_shared_secret,
             default_repo=default_repo,
             task_timeout_seconds=max(30, task_timeout_seconds),
+            bot_data_dir=bot_data_dir,
         )
 
         if errors:
