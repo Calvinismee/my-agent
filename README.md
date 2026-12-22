@@ -2,21 +2,129 @@
 
 Personal Discord bot for remote coding from your phone on an Ubuntu VPS using a **sidecar architecture (`bot` + `worker` + `9router`)** — no LLM tool calling and no `/var/run/docker.sock` mount.
 
-## Architecture
+## System Architecture
 
-```text
-Discord (Phone)
-   │
-   ▼
-[Container: bot] ──HTTP/SSE (internal Docker)──▶ [Container: worker]
-   │  • #coding-agent / /code → thread + diff        • agy -p ... --output-format stream-json
-   │  • #vps-logs → audit log                        • Branch-only: agent/<thread-id>
-   │  • #daily-chat ──HTTP──▶ [Container: 9router]   • Isolated SSH key (Approve & Push only)
-   └─ Strict OWNER_ID whitelist   (OpenAI-compatible gateway on :20128)
+### Sidecar & Security Isolation Overview
+
+```mermaid
+flowchart TB
+    subgraph Discord["Discord (OWNER_ID Whitelist)"]
+        DChat["#daily-chat (LLM Chat & Memory)"]
+        DCode["#coding-agent & /code (Threads + Diff Buttons)"]
+        DLogs["#vps-logs (Audit Log)"]
+    end
+
+    subgraph VPS["Ubuntu VPS — Dokploy (Internal Network: daily_agent_net)"]
+        subgraph Bot["Container: bot (python:3.12-slim)"]
+            BotApp["Discord Bot & DailyAgent"]
+            BotMem["MemoryStore (/app/data/instructions.json)"]
+            BotClient["CodingAgentClient (HTTP/SSE)"]
+        end
+
+        subgraph Worker["Container: worker (Private :8000)"]
+            WorkerAPI["FastAPI Worker (X-Worker-Secret)"]
+            AgyRunner["agy CLI Runner (Secrets Stripped, GIT_SSH=/bin/false)"]
+            SkillsMgr["SkillsManager (Global SKILL.md)"]
+            GitPush["Isolated Git SSH (Temp chmod 600 Key)"]
+        end
+
+        subgraph Router["Container: 9router (:20128)"]
+            RouterGW["OpenAI-Compatible Gateway & Dashboard"]
+        end
+
+        subgraph Storage["Persistent Volumes & Host Mounts"]
+            VolBot[("bot_data (/app/data)")]
+            VolRouter[("nine_router_data (/app/data)")]
+            VolAgy[("agy_gemini & agy_config (/root/.gemini, /root/.config)")]
+            HostProj[("Host: /workspace/projects")]
+            HostSSH[("Host RO: /opt/daily-agent/secrets/id_ed25519")]
+        end
+    end
+
+    subgraph External["External Services"]
+        LLM["Upstream LLM Providers"]
+        AgyCloud["Antigravity Cloud"]
+        GitRemote["GitHub / GitLab (SSH & HTTPS)"]
+    end
+
+    DChat <--> BotApp
+    DCode <--> BotApp
+    BotApp --> DLogs
+
+    BotApp <--> BotMem
+    BotMem --- VolBot
+    BotApp -->|"OpenAI API (HTTP)"| RouterGW
+    BotApp <--> BotClient
+
+    BotClient -->|"HTTP / SSE (X-Worker-Secret)"| WorkerAPI
+    WorkerAPI --> AgyRunner
+    WorkerAPI --> SkillsMgr
+    WorkerAPI -->|"Approve & Push / Clone"| GitPush
+
+    AgyRunner --- VolAgy
+    SkillsMgr --- VolAgy
+    AgyRunner --- HostProj
+    GitPush --- HostProj
+    GitPush -.->|"Read-only copy on demand"| HostSSH
+
+    RouterGW --- VolRouter
+    RouterGW -->|"API Requests"| LLM
+    AgyRunner -->|"Authenticated CLI"| AgyCloud
+    GitPush -->|"git push / clone"| GitRemote
 ```
 
-- **`bot`**: Lightweight (`python:3.12-slim`) with no access to project files or SSH keys.
-- **`worker`**: The only container that mounts `/workspace/projects` and runs `agy`. While `agy` executes, secrets are stripped and `GIT_SSH_COMMAND` is forced to `/bin/false`. The SSH key is only copied to a temporary `chmod 600` file when `POST /tasks/{id}/push` is triggered by the **`Approve & Push`** button.
+### Coding Task & Review Lifecycle
+
+```mermaid
+sequenceDiagram
+    actor User as Owner (Discord)
+    participant Bot as bot Container
+    participant Worker as worker Container
+    participant Agy as agy CLI
+    participant Router as 9router (LLM)
+    participant Git as GitHub / GitLab
+
+    User->>Bot: /code or message in #coding-agent
+    Bot->>User: Create Discord Thread & live status message
+    Bot->>Worker: POST /tasks (SSE, X-Worker-Secret)
+    Worker->>Worker: Lock repo & checkout -b agent/{thread_id}
+    Worker->>Agy: Spawn agy (secrets stripped, GIT_SSH=/bin/false)
+    loop Streaming Progress
+        Agy-->>Worker: stream-json events
+        Worker-->>Bot: SSE status & log events
+        Bot-->>User: Edit live status message in thread
+    end
+    Agy-->>Worker: Process finished
+    Bot->>Worker: GET /tasks/{id}/diff
+    Worker-->>Bot: Changed files + .diff (max 500 KB)
+    opt LLM_SUMMARIZE_DIFF=true
+        Bot->>Router: Summarize diff (OpenAI API)
+        Router-->>Bot: Concise summary
+    end
+    Bot->>User: Post Diff Card + .diff + Approve & Push / Revise / Discard
+
+    alt Approve & Push
+        User->>Bot: Click Approve & Push
+        Bot->>Worker: POST /tasks/{id}/push
+        Worker->>Git: Commit & push agent/{thread_id} (temp chmod 600 SSH key)
+        Worker->>Worker: Checkout base branch & release repo lock
+        Bot-->>User: Confirmation embed + #vps-logs audit entry
+    else Revise
+        User->>Bot: Reply in thread with follow-up prompt
+        Bot->>Worker: POST /tasks (is_revision=true, same branch & session)
+    else Discard
+        User->>Bot: Click Discard
+        Bot->>Worker: POST /tasks/{id}/discard
+        Worker->>Worker: git reset --hard, clean -fd, delete branch & unlock repo
+        Bot-->>User: Abort confirmation + #vps-logs audit entry
+    end
+```
+
+### Component Breakdown
+
+- **`bot`**: Lightweight (`python:3.12-slim`) Discord interface with strict `OWNER_ID` whitelisting and **no access** to project files, SSH keys, or `/var/run/docker.sock`. Stores persistent `#daily-chat` instructions/memories in `bot_data`.
+- **`worker`**: Private FastAPI sidecar (not exposed publicly) and the **only** container mounting `/workspace/projects` and running `agy`. Enforces per-repo locking and `agent/<thread-id>` branches. While `agy` executes, sensitive environment variables are stripped and `GIT_SSH_COMMAND` is forced to `/bin/false`. The read-only SSH deploy key is only copied into a temporary `chmod 600` file for explicit `POST /tasks/{id}/push` (**Approve & Push**) or SSH repo/skill cloning.
+- **`9router`**: Internal OpenAI-compatible LLM gateway (`:20128`) powering `#daily-chat`, optional diff summarization (`LLM_SUMMARIZE_DIFF`), and `/learn` skill synthesis.
 
 ## 1. Discord Bot Setup
 
@@ -44,7 +152,7 @@ cat /opt/daily-agent/secrets/id_ed25519.pub
 
 Add the public key as a **Deploy Key (Read/Write)** on your GitHub/GitLab repositories.
 
-*(Optional, recommended for strict host verification)* generate `known_hosts` and uncomment its mount in `docker-compose.yml`:
+*(Optional, recommended for strict host verification)* generate `known_hosts` and uncomment its mount in `daily-agent/docker-compose.yml`:
 
 ```bash
 ssh-keyscan github.com gitlab.com | sudo tee /opt/daily-agent/secrets/known_hosts
@@ -55,7 +163,7 @@ Make sure all repos live under `HOST_PROJECTS_DIR` (default `/workspace/projects
 ## 3. Deploy with Dokploy
 
 1. In Dokploy, create a **Compose** service pointing to `daily-agent/`.
-2. Copy `.env.example` into Dokploy's **Environment** tab and fill in all required values.
+2. Copy `daily-agent/.env.example` into Dokploy's **Environment** tab and fill in all required values.
    - Generate the internal shared secret with `openssl rand -hex 32` → set `WORKER_SHARED_SECRET`.
    - Set `NINE_ROUTER_INITIAL_PASSWORD` to a strong password.
    - Keep `LLM_BASE_URL=http://9router:20128/v1` (uses the internal `9router` container).
@@ -68,7 +176,7 @@ Make sure all repos live under `HOST_PROJECTS_DIR` (default `/workspace/projects
 
 - **Option A — Dokploy Domains tab:** Attach a domain in Dokploy's **Domains** tab to service **`9router`** on port **`20128`**, save, and click **Deploy**.
 - **Option B — SSH Tunnel (no public URL):**
-  1. Uncomment the localhost port mapping under `9router` in `docker-compose.yml`:
+  1. Ensure the localhost port mapping is enabled under `9router` in `daily-agent/docker-compose.yml`:
      ```yaml
      ports:
        - "127.0.0.1:20128:20128"
@@ -91,6 +199,7 @@ Make sure all repos live under `HOST_PROJECTS_DIR` (default `/workspace/projects
 Auth state is persisted in Docker named volumes (`agy_gemini` & `agy_config`) so it survives restarts:
 
 ```bash
+cd daily-agent
 docker compose exec worker agy login --no-browser
 docker compose exec worker agy login --status
 ```
