@@ -89,6 +89,28 @@ class CodingAgentClient:
         self._repos_cached_at = now
         return list(repos)
 
+    async def clone_repo(
+        self,
+        url: str,
+        *,
+        name: str | None = None,
+        branch: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"url": url}
+        if name:
+            payload["name"] = name
+        if branch:
+            payload["branch"] = branch
+        result = await self._request_json(
+            "POST",
+            "/repos/clone",
+            json=payload,
+            timeout=httpx.Timeout(connect=10.0, read=200.0, write=30.0, pool=10.0),
+        )
+        self._repos_cache = []
+        self._repos_cached_at = 0.0
+        return result
+
     async def stream_task(
         self,
         task_id: str,

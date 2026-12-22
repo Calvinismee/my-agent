@@ -83,6 +83,12 @@ class SkillImportRequest(BaseModel):
     branch: str | None = Field(default=None, max_length=128)
 
 
+class RepoCloneRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=512)
+    name: str | None = Field(default=None, max_length=128)
+    branch: str | None = Field(default=None, max_length=128)
+
+
 async def require_secret(x_worker_secret: str | None = Header(default=None)) -> None:
     if not x_worker_secret or not hmac.compare_digest(x_worker_secret, WORKER_SHARED_SECRET):
         raise HTTPException(status_code=401, detail="Unauthorized: invalid worker secret.")
@@ -229,9 +235,76 @@ async def health() -> dict[str, Any]:
     }
 
 
+def _derive_repo_name(url: str, explicit_name: str | None) -> str:
+    if explicit_name and explicit_name.strip():
+        candidate = explicit_name.strip()
+    else:
+        tail = url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        candidate = tail[:-4] if tail.endswith(".git") else tail
+    if not candidate or ".." in candidate or not REPO_NAME_RE.match(candidate):
+        raise HTTPException(status_code=400, detail=f"Invalid repository name: '{candidate}'.")
+    return candidate
+
+
 @app.get("/repos", dependencies=[Depends(require_secret)])
 async def get_repos() -> dict[str, Any]:
     return {"repos": _list_git_repos()}
+
+
+@app.post("/repos/clone", dependencies=[Depends(require_secret)])
+async def clone_repo(req: RepoCloneRequest) -> dict[str, Any]:
+    url = req.url.strip()
+    if not url or url.startswith("-"):
+        raise HTTPException(status_code=400, detail="Invalid repository URL.")
+
+    is_https = url.startswith(("https://", "http://"))
+    is_ssh = url.startswith(("git@", "ssh://"))
+    if not (is_https or is_ssh):
+        raise HTTPException(
+            status_code=400,
+            detail="URL must start with git@, ssh://, https://, or http://.",
+        )
+
+    branch = req.branch.strip() if req.branch else None
+    if branch and branch.startswith("-"):
+        raise HTTPException(status_code=400, detail="Invalid branch name.")
+
+    repo_name = _derive_repo_name(url, req.name)
+    WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    root = WORKSPACE_ROOT.resolve()
+    target = (root / repo_name).resolve()
+    if target.parent != root:
+        raise HTTPException(status_code=400, detail="Invalid target repository path.")
+    if target.exists():
+        raise HTTPException(status_code=409, detail=f"Repository '{repo_name}' already exists in {root}.")
+
+    args = ["clone"]
+    if branch:
+        args.extend(["--branch", branch])
+    args.extend(["--", url, str(target)])
+
+    if is_ssh:
+        with tempfile.TemporaryDirectory(prefix="daily-agent-clone-") as tmpdir:
+            clone_env = _build_isolated_ssh_env(tmpdir)
+            rc, out, err = await _run_git(root, args, env=clone_env, timeout=180)
+    else:
+        rc, out, err = await _run_git(root, args, env=_git_base_env(), timeout=180)
+
+    if rc != 0:
+        shutil.rmtree(target, ignore_errors=True)
+        raise HTTPException(
+            status_code=502,
+            detail=f"git clone failed: {(err or out).strip()[:800]}",
+        )
+
+    active_branch = await _current_branch(target)
+    return {
+        "status": "cloned",
+        "repo": repo_name,
+        "branch": active_branch,
+        "url": url,
+        "is_ssh": is_ssh,
+    }
 
 
 @app.post("/tasks", dependencies=[Depends(require_secret)])

@@ -111,6 +111,7 @@ Run `/worker-status` in Discord to confirm `Antigravity CLI` shows `Logged in` a
   - **`Approve & Push`**: Commits any uncommitted changes, pushes `agent/<thread-id>` to `origin`, checks back out to the base branch, and releases the repo lock.
   - **`Revise`**: Reply directly in the same thread with follow-up instructions; `agy` continues the session on the same branch.
   - **`Discard`**: Runs `git reset --hard`, `git clean -fd`, checks back out to the base branch, deletes the temporary branch, and releases the repo lock.
+- **Add a repository from Discord:** Run `/add-repo <url> [name] [branch]` to clone a repo directly into `/workspace/projects` (SSH URLs recommended so `Approve & Push` works out of the box).
 - **Other commands:** `/repos`, `/worker-status`, `/clear`.
 
 ### Persistent Instructions & Memories (`#daily-chat`)

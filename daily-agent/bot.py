@@ -674,6 +674,52 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
         formatted = "\n".join(f"• `{r}`" for r in repos)
         await interaction.followup.send(f"**Available repositories ({len(repos)}):**\n{formatted}", ephemeral=True)
 
+    @bot.tree.command(name="add-repo", description="Clone a Git repository into /workspace/projects from Discord.")
+    @app_commands.describe(
+        url="Git SSH or HTTPS URL (SSH recommended so Approve & Push works)",
+        name="Optional folder name override",
+        branch="Optional branch to check out",
+    )
+    async def add_repo_command(
+        interaction: discord.Interaction,
+        url: str,
+        name: str | None = None,
+        branch: str | None = None,
+    ) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied. Unrecognized unit.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            result = await bot.worker.clone_repo(
+                url.strip(),
+                name=name.strip() if name else None,
+                branch=branch.strip() if branch else None,
+            )
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ Repository clone failed: {exc.message}")
+            await bot.log_vps(f"❌ Repository clone fault for `{url.strip()}`: {exc.message}")
+            return
+
+        repo_name = result.get("repo", "unknown")
+        active_branch = result.get("branch", "unknown")
+        embed = discord.Embed(
+            title=f"📦 Repository Registered — {repo_name}",
+            color=discord.Color.green(),
+        )
+        embed.add_field(name="Branch", value=f"`{active_branch}`", inline=True)
+        embed.add_field(name="Source", value=f"`{result.get('url', url.strip())}`", inline=False)
+        if not result.get("is_ssh"):
+            embed.add_field(
+                name="Advisory",
+                value="Cloned over HTTP(S). `Approve & Push` requires an SSH remote (`git@...`).",
+                inline=False,
+            )
+        embed.set_footer(text="Ready for /code and #coding-agent.")
+        await interaction.followup.send(embed=embed)
+        await bot.log_vps(f"📦 Repository registered — `{repo_name}` (`{active_branch}`). Ready for dispatch.")
+
     @bot.tree.command(name="worker-status", description="Check worker health and agy login status.")
     async def worker_status_command(interaction: discord.Interaction) -> None:
         if not bot.is_owner(interaction.user.id):
