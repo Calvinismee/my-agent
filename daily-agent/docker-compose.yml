@@ -35,8 +35,8 @@ services:
     expose:
       - "20128"
     # Uncomment to access the dashboard via SSH tunnel instead of a Dokploy domain:
-    # ports:
-    #   - "127.0.0.1:20128:20128"
+    ports:
+      - "127.0.0.1:20128:20128"
     environment:
       DATA_DIR: /app/data
       INITIAL_PASSWORD: ${NINE_ROUTER_INITIAL_PASSWORD:-change_me_now}
