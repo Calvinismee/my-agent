@@ -148,11 +148,17 @@ class MemoryStore:
         self._save()
         return count
 
+    def format_memories_for_system_prompt(self) -> str:
+        if not self._memories:
+            return ""
+        bullets = "\n".join(f"- {entry.text}" for entry in self._memories)
+        return f"## Remembered Preferences\n{bullets}"
+
     def format_for_system_prompt(self) -> str:
         sections: list[str] = []
         if self._custom_instructions:
             sections.append(f"## Custom Instructions\n{self._custom_instructions}")
-        if self._memories:
-            bullets = "\n".join(f"- {entry.text}" for entry in self._memories)
-            sections.append(f"## Remembered Preferences\n{bullets}")
+        memories_block = self.format_memories_for_system_prompt()
+        if memories_block:
+            sections.append(memories_block)
         return "\n\n".join(sections)

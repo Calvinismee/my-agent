@@ -60,11 +60,12 @@ class DailyAgent:
         skills_catalog: list[dict[str, Any]] | None = None,
         active_skills: list[dict[str, Any]] | None = None,
     ) -> str:
-        sections: list[str] = [self.config.llm_system_prompt]
+        base_prompt = self.memory_store.get_custom_instructions() or self.config.llm_system_prompt
+        sections: list[str] = [base_prompt]
 
-        persistent_memory = self.memory_store.format_for_system_prompt()
-        if persistent_memory:
-            sections.append(persistent_memory)
+        memories_block = self.memory_store.format_memories_for_system_prompt()
+        if memories_block:
+            sections.append(memories_block)
 
         if skills_catalog:
             lines = [

@@ -748,8 +748,8 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
             memories = bot.memory.list_memories()
             embed = discord.Embed(title="Standing Orders & Memory", color=discord.Color.blurple())
             embed.add_field(
-                name="Custom Instructions",
-                value=current[:1000] if current else "(none set — using Handler One default)",
+                name="Active System Prompt",
+                value=current[:1000] if current else "(using default Handler One fallback)",
                 inline=False,
             )
             if memories:
@@ -773,7 +773,7 @@ def register_slash_commands(bot: DailyAgentBot) -> None:
                 return
             bot.memory.set_custom_instructions(clean)
             await interaction.response.send_message(
-                f"✅ Acknowledged. Standing instructions updated ({len(clean)} chars).",
+                f"✅ Acknowledged. Active system prompt replaced via `/instructions` ({len(clean)} chars).",
                 ephemeral=True,
             )
             await bot.log_vps("📝 Standing instructions for `#daily-chat` updated.")
