@@ -9,6 +9,7 @@ import shlex
 import shutil
 import tempfile
 import time
+import urllib.parse
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -251,6 +252,18 @@ async def get_repos() -> dict[str, Any]:
     return {"repos": _list_git_repos()}
 
 
+def _https_to_ssh_url(url: str) -> str | None:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.port is not None:
+        return None
+    path = parsed.path.strip("/")
+    if not path or "/" not in path:
+        return None
+    if not path.endswith(".git"):
+        path += ".git"
+    return f"git@{parsed.hostname}:{path}"
+
+
 @app.post("/repos/clone", dependencies=[Depends(require_secret)])
 async def clone_repo(req: RepoCloneRequest) -> dict[str, Any]:
     url = req.url.strip()
@@ -264,6 +277,13 @@ async def clone_repo(req: RepoCloneRequest) -> dict[str, Any]:
             status_code=400,
             detail="URL must start with git@, ssh://, https://, or http://.",
         )
+
+    if is_https and GIT_SSH_KEY_PATH.is_file():
+        converted = _https_to_ssh_url(url)
+        if converted:
+            url = converted
+            is_https = False
+            is_ssh = True
 
     branch = req.branch.strip() if req.branch else None
     if branch and branch.startswith("-"):
@@ -580,6 +600,12 @@ async def push_task(task_id: str) -> dict[str, Any]:
 
         rc, sha_out, _ = await _run_git(repo_path, ["rev-parse", "--short", "HEAD"])
         commit_sha = sha_out.strip() if rc == 0 else "unknown"
+
+        rc_rem, rem_out, _ = await _run_git(repo_path, ["remote", "get-url", "origin"])
+        if rc_rem == 0:
+            ssh_url = _https_to_ssh_url(rem_out.strip())
+            if ssh_url:
+                await _run_git(repo_path, ["remote", "set-url", "origin", ssh_url])
 
         with tempfile.TemporaryDirectory(prefix="daily-agent-ssh-") as tmpdir:
             push_env = _build_isolated_ssh_env(tmpdir)
