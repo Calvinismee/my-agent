@@ -1,0 +1,689 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import re
+import time
+from collections import deque
+from typing import Any
+
+import discord
+from discord import app_commands
+
+from agent import DailyAgent
+from config import BotConfig
+from tools.coding_agent import CodingAgentClient, CodingWorkerError
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("daily-agent")
+
+REPO_PREFIX_RE = re.compile(r"^repo\s*:\s*([A-Za-z0-9._-]+)\s*$", re.IGNORECASE)
+DISCORD_MSG_LIMIT = 1950
+STATUS_EDIT_INTERVAL = 2.5
+
+
+def chunk_text(text: str, limit: int = DISCORD_MSG_LIMIT) -> list[str]:
+    if not text:
+        return ["(empty)"]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at <= limit // 2:
+            split_at = limit
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def parse_coding_message(content: str, default_repo: str | None) -> tuple[str | None, str]:
+    """Parse optional first-line `repo: <name>` prefix in #coding-agent."""
+    stripped = content.strip()
+    if not stripped:
+        return default_repo, ""
+
+    lines = stripped.splitlines()
+    match = REPO_PREFIX_RE.match(lines[0].strip())
+    if match:
+        repo = match.group(1)
+        prompt = "\n".join(lines[1:]).strip()
+        return repo, prompt
+    return default_repo, stripped
+
+
+def make_thread_name(repo: str, task: str) -> str:
+    single_line = " ".join(task.split())
+    title = f"{repo}: {single_line}"
+    return title[:95] if len(title) > 95 else title
+
+
+def make_disabled_action_view(task_id: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.Button(
+            label="Approve & Push",
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            custom_id=f"task:push:{task_id}",
+            disabled=True,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Revise",
+            style=discord.ButtonStyle.secondary,
+            emoji="✏️",
+            custom_id=f"task:revise:{task_id}",
+            disabled=True,
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Discard",
+            style=discord.ButtonStyle.danger,
+            emoji="🗑️",
+            custom_id=f"task:discard:{task_id}",
+            disabled=True,
+        )
+    )
+    return view
+
+
+class TaskActionButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"task:(?P<action>push|revise|discard):(?P<task_id>[A-Za-z0-9_-]+)",
+):
+    """Persistent button handler that survives bot restarts."""
+
+    def __init__(self, action: str, task_id: str) -> None:
+        self.action = action
+        self.task_id = task_id
+
+        if action == "push":
+            label = "Approve & Push"
+            style = discord.ButtonStyle.success
+            emoji = "✅"
+        elif action == "revise":
+            label = "Revise"
+            style = discord.ButtonStyle.secondary
+            emoji = "✏️"
+        else:
+            label = "Discard"
+            style = discord.ButtonStyle.danger
+            emoji = "🗑️"
+
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=style,
+                emoji=emoji,
+                custom_id=f"task:{action}:{task_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> TaskActionButton:
+        return cls(action=match.group("action"), task_id=match.group("task_id"))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot = interaction.client
+        assert isinstance(bot, DailyAgentBot)
+
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        if self.action == "revise":
+            await interaction.response.send_message(
+                "Reply directly in this thread with your revision instructions. "
+                "The bot will continue the `agy` session on the same branch.",
+                ephemeral=False,
+            )
+            return
+
+        await interaction.response.defer(thinking=True)
+
+        if self.action == "push":
+            try:
+                result = await bot.worker.push_task(self.task_id)
+            except CodingWorkerError as exc:
+                await interaction.followup.send(f"❌ Push failed: {exc.message}")
+                await bot.log_vps(f"❌ Push failed for task `{self.task_id}`: {exc.message}")
+                return
+
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(view=make_disabled_action_view(self.task_id))
+                except discord.HTTPException:
+                    pass
+
+            embed = discord.Embed(
+                title="✅ Branch Pushed Successfully",
+                color=discord.Color.green(),
+            )
+            embed.add_field(name="Repo", value=f"`{result['repo']}`", inline=True)
+            embed.add_field(name="Branch", value=f"`{result['branch']}`", inline=True)
+            embed.add_field(name="Commit", value=f"`{result['commit_sha']}`", inline=True)
+            if result.get("warning"):
+                embed.add_field(name="Warning", value=str(result["warning"])[:1000], inline=False)
+
+            await interaction.followup.send(embed=embed)
+            await bot.log_vps(
+                f"✅ Push succeeded: `{result['repo']}` branch `{result['branch']}` (`{result['commit_sha']}`)"
+            )
+            return
+
+        if self.action == "discard":
+            try:
+                result = await bot.worker.discard_task(self.task_id)
+            except CodingWorkerError as exc:
+                await interaction.followup.send(f"❌ Discard failed: {exc.message}")
+                await bot.log_vps(f"❌ Discard failed for task `{self.task_id}`: {exc.message}")
+                return
+
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(view=make_disabled_action_view(self.task_id))
+                except discord.HTTPException:
+                    pass
+
+            await interaction.followup.send(
+                f"🗑️ Task discarded. Branch `{result['branch']}` was deleted and `{result['repo']}` was returned to `{result.get('base_branch', 'base')}`."
+            )
+            await bot.log_vps(f"🗑️ Discard succeeded: `{result['repo']}` branch `{result['branch']}`")
+
+
+def build_action_view(task_id: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(TaskActionButton("push", task_id))
+    view.add_item(TaskActionButton("revise", task_id))
+    view.add_item(TaskActionButton("discard", task_id))
+    return view
+
+
+def build_diff_embed(
+    diff_data: dict[str, Any],
+    *,
+    summary: str | None = None,
+    had_error: bool = False,
+    error_message: str | None = None,
+) -> discord.Embed:
+    repo = str(diff_data.get("repo", "unknown"))
+    branch = str(diff_data.get("branch", "unknown"))
+    base_branch = str(diff_data.get("base_branch", "main"))
+    files = diff_data.get("files") or []
+    total_added = int(diff_data.get("total_added", 0))
+    total_deleted = int(diff_data.get("total_deleted", 0))
+    has_changes = bool(diff_data.get("has_changes", False))
+
+    if had_error:
+        title = f"⚠️ Task Finished with Error — {repo}"
+        color = discord.Color.orange()
+    elif has_changes:
+        title = f"📦 Diff Ready for Review — {repo}"
+        color = discord.Color.blue()
+    else:
+        title = f"ℹ️ No File Changes — {repo}"
+        color = discord.Color.light_grey()
+
+    embed = discord.Embed(title=title[:256], color=color)
+    embed.add_field(name="Branch", value=f"`{branch}` → `{base_branch}`", inline=False)
+
+    if error_message:
+        embed.add_field(name="Error", value=error_message[:1000], inline=False)
+
+    if files:
+        lines: list[str] = []
+        for f in files[:20]:
+            if f.get("binary"):
+                lines.append(f"• `{f['path']}` (binary)")
+            else:
+                lines.append(f"• `{f['path']}` (+{f['added']} / -{f['deleted']})")
+        if len(files) > 20:
+            lines.append(f"… and {len(files) - 20} more files.")
+        file_block = "\n".join(lines)[:1024]
+        embed.add_field(
+            name=f"Changed Files ({len(files)} files, +{total_added} / -{total_deleted})",
+            value=file_block,
+            inline=False,
+        )
+
+    if summary:
+        embed.add_field(name="Summary", value=summary[:1024], inline=False)
+
+    tail = diff_data.get("output_tail") or []
+    if tail and not has_changes:
+        tail_text = "\n".join(str(x) for x in tail[-5:])[:950]
+        embed.add_field(name="Last Output", value=f"```{tail_text}```", inline=False)
+
+    if diff_data.get("truncated"):
+        embed.set_footer(text="The .diff attachment was truncated at 500 KB.")
+
+    return embed
+
+
+class DailyAgentBot(discord.Client):
+    def __init__(self, config: BotConfig) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(intents=intents)
+
+        self.config = config
+        self.tree = app_commands.CommandTree(self)
+        self.agent = DailyAgent(config)
+        self.worker = CodingAgentClient(
+            base_url=config.worker_url,
+            shared_secret=config.worker_shared_secret,
+            timeout_seconds=config.task_timeout_seconds,
+        )
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def is_owner(self, user_id: int) -> bool:
+        return user_id == self.config.owner_id
+
+    async def setup_hook(self) -> None:
+        self.add_dynamic_items(TaskActionButton)
+        register_slash_commands(self)
+
+        if self.config.guild_id:
+            guild = discord.Object(id=self.config.guild_id)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            logger.info("Slash commands synced to guild %s", self.config.guild_id)
+        else:
+            await self.tree.sync()
+            logger.info("Slash commands synced globally")
+
+    async def close(self) -> None:
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        await self.worker.aclose()
+        await self.agent.aclose()
+        await super().close()
+
+    async def on_ready(self) -> None:
+        logger.info("Bot online as %s (ID: %s)", self.user, self.user.id if self.user else "?")
+        await self.log_vps(f"🟢 Bot online as **{self.user}** (`daily-agent` v1 ready).")
+
+    async def log_vps(self, message: str) -> None:
+        channel = self.get_channel(self.config.vps_logs_channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(self.config.vps_logs_channel_id)
+            except discord.HTTPException as exc:
+                logger.warning("Failed to fetch #vps-logs: %s", exc)
+                return
+
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return
+
+        for part in chunk_text(message):
+            try:
+                await channel.send(part)
+            except discord.HTTPException as exc:
+                logger.warning("Failed to send log to #vps-logs: %s", exc)
+
+    def spawn_task(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def get_coding_channel(self) -> discord.TextChannel:
+        channel = self.get_channel(self.config.coding_agent_channel_id)
+        if channel is None:
+            channel = await self.fetch_channel(self.config.coding_agent_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            raise RuntimeError("CODING_AGENT_CHANNEL_ID must point to a Discord TextChannel.")
+        return channel
+
+    async def run_coding_workflow(
+        self,
+        thread: discord.Thread,
+        repo: str,
+        prompt: str,
+        *,
+        is_revision: bool = False,
+    ) -> None:
+        task_id = str(thread.id)
+        start_ts = time.monotonic()
+        last_edit = 0.0
+        latest_status = "Contacting worker..."
+        tail: deque[str] = deque(maxlen=4)
+        had_error = False
+        error_message: str | None = None
+        branch_name = f"agent/{task_id}"
+        active_repo = repo or "thread-repo"
+
+        status_msg = await thread.send(
+            f"⏳ **Starting {'revision' if is_revision else 'task'}** (`{active_repo}`)\n"
+            f"Status: {latest_status}"
+        )
+        await self.log_vps(
+            f"▶️ {'Revision' if is_revision else 'New task'} started | "
+            f"repo: `{active_repo}` | thread: {thread.mention} (`{task_id}`)"
+        )
+
+        async def maybe_edit_status(*, force: bool = False) -> None:
+            nonlocal last_edit
+            now = time.monotonic()
+            if not force and (now - last_edit) < STATUS_EDIT_INTERVAL:
+                return
+            last_edit = now
+            elapsed = int(now - start_ts)
+            body = (
+                f"⏳ **{'Revision' if is_revision else 'Task'} running** — `{active_repo}` (`{branch_name}`) • `{elapsed}s`\n"
+                f"**Status:** {latest_status}"
+            )
+            if tail:
+                snippet = "\n".join(tail)[-800:]
+                body += f"\n```\n{snippet}\n```"
+            try:
+                await status_msg.edit(content=body[:DISCORD_MSG_LIMIT])
+            except discord.HTTPException:
+                pass
+
+        try:
+            async for event in self.worker.stream_task(
+                task_id=task_id,
+                repo=repo,
+                prompt=prompt,
+                is_revision=is_revision,
+            ):
+                evt_type = str(event.get("type", "log"))
+                msg = str(event.get("message", "")).strip()
+
+                if evt_type == "meta":
+                    if event.get("repo"):
+                        active_repo = str(event["repo"])
+                    if event.get("branch"):
+                        branch_name = str(event["branch"])
+                elif evt_type == "status" and msg:
+                    latest_status = msg[:200]
+                elif evt_type == "log" and msg:
+                    tail.append(msg[:220])
+                elif evt_type == "error":
+                    had_error = True
+                    error_message = msg or "An error occurred while running agy."
+                    latest_status = f"Error: {error_message[:150]}"
+                    tail.append(f"[ERROR] {error_message[:200]}")
+                elif evt_type == "done":
+                    latest_status = msg or "agy execution finished."
+
+                await maybe_edit_status(force=(evt_type in {"error", "done"}))
+        except CodingWorkerError as exc:
+            had_error = True
+            error_message = exc.message
+            latest_status = f"Worker error: {exc.message[:150]}"
+            await maybe_edit_status(force=True)
+            await self.log_vps(
+                f"❌ Worker error | thread: {thread.mention} | `{exc.message}`"
+            )
+            # If initial creation failed before a branch existed, stop cleanly without a diff card.
+            if not is_revision and exc.status_code in {400, 404, 409}:
+                await status_msg.edit(content=f"❌ **Could not start task:** {exc.message}"[:DISCORD_MSG_LIMIT])
+                return
+            if is_revision and exc.status_code in {404, 409}:
+                await status_msg.edit(content=f"⚠️ **Revision rejected:** {exc.message}"[:DISCORD_MSG_LIMIT])
+                return
+        except Exception as exc:  # pragma: no cover - defensive runtime guard
+            had_error = True
+            error_message = str(exc)
+            latest_status = f"Unexpected error: {error_message[:150]}"
+            await maybe_edit_status(force=True)
+            await self.log_vps(f"❌ Unexpected exception in {thread.mention}: `{exc}`")
+
+        elapsed_total = int(time.monotonic() - start_ts)
+        try:
+            diff_data = await self.worker.get_diff(task_id)
+        except CodingWorkerError as exc:
+            await status_msg.edit(
+                content=(
+                    f"{'⚠️' if had_error else '✅'} **Finished in `{elapsed_total}s`**\n"
+                    f"Failed to fetch diff: {exc.message}"
+                )[:DISCORD_MSG_LIMIT]
+            )
+            await self.log_vps(f"⚠️ Failed to fetch diff for `{task_id}`: {exc.message}")
+            return
+
+        active_repo = str(diff_data.get("repo", active_repo))
+        branch_name = str(diff_data.get("branch", branch_name))
+        await status_msg.edit(
+            content=(
+                f"{'⚠️' if had_error else '✅'} **{'Revision' if is_revision else 'Task'} finished** — "
+                f"`{active_repo}` (`{branch_name}`) in `{elapsed_total}s`"
+            )[:DISCORD_MSG_LIMIT]
+        )
+
+        diff_text = str(diff_data.get("diff_text", ""))
+        files = diff_data.get("files") or []
+        summary: str | None = None
+        if diff_text.strip() and self.config.llm_summarize_diff:
+            summary = await self.agent.summarize_diff(active_repo, files, diff_text)
+
+        embed = build_diff_embed(
+            diff_data,
+            summary=summary,
+            had_error=had_error,
+            error_message=error_message,
+        )
+
+        discord_file: discord.File | None = None
+        if diff_text.strip():
+            safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "_", active_repo)
+            discord_file = discord.File(
+                fp=io.BytesIO(diff_text.encode("utf-8", errors="replace")),
+                filename=f"{safe_repo}-{task_id}.diff",
+            )
+
+        view = build_action_view(task_id)
+        if discord_file is not None:
+            await thread.send(embed=embed, file=discord_file, view=view)
+        else:
+            await thread.send(embed=embed, view=view)
+
+        await self.log_vps(
+            f"{'⚠️' if had_error else '✅'} Task finished | repo: `{active_repo}` | "
+            f"branch: `{branch_name}` | +{diff_data.get('total_added', 0)}/-{diff_data.get('total_deleted', 0)} "
+            f"| duration: `{elapsed_total}s`"
+        )
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+        if not self.is_owner(message.author.id):
+            return
+
+        content = message.content.strip()
+        if not content:
+            return
+
+        # 1) #daily-chat — pure OpenAI-compatible chat (no tool calling)
+        if message.channel.id == self.config.daily_chat_channel_id:
+            async with message.channel.typing():
+                try:
+                    reply = await self.agent.chat(message.channel.id, content)
+                except Exception as exc:
+                    logger.exception("LLM chat error")
+                    await message.reply(f"❌ Failed to call LLM: {exc}")
+                    await self.log_vps(f"❌ LLM error in `#daily-chat`: `{exc}`")
+                    return
+            for part in chunk_text(reply):
+                await message.reply(part)
+            return
+
+        # 2) #coding-agent — direct trigger, creates a new Discord Thread
+        if message.channel.id == self.config.coding_agent_channel_id:
+            repo, prompt = parse_coding_message(content, self.config.default_repo)
+            if not repo:
+                try:
+                    repos = await self.worker.list_repos()
+                    repo_list = ", ".join(f"`{r}`" for r in repos) if repos else "(none yet)"
+                except CodingWorkerError as exc:
+                    repo_list = f"(failed to list repos: {exc.message})"
+                await message.reply(
+                    "Specify the repo on the first line:\n"
+                    "```\nrepo: repo-name\ncoding instructions here\n```\n"
+                    f"Or use `/code`. Available repos: {repo_list}"
+                )
+                return
+
+            if not prompt:
+                await message.reply("Add task instructions after the `repo: ...` line.")
+                return
+
+            thread = await message.create_thread(name=make_thread_name(repo, prompt))
+            self.spawn_task(self.run_coding_workflow(thread, repo, prompt, is_revision=False))
+            return
+
+        # 3) Reply inside a thread under #coding-agent — revision on the same branch/session
+        if (
+            isinstance(message.channel, discord.Thread)
+            and message.channel.parent_id == self.config.coding_agent_channel_id
+        ):
+            self.spawn_task(
+                self.run_coding_workflow(
+                    message.channel,
+                    repo="",
+                    prompt=content,
+                    is_revision=True,
+                )
+            )
+
+
+def register_slash_commands(bot: DailyAgentBot) -> None:
+    async def repo_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        if not bot.is_owner(interaction.user.id):
+            return []
+        try:
+            repos = await bot.worker.list_repos(use_cache=True)
+        except CodingWorkerError:
+            return []
+        lowered = current.lower().strip()
+        matched = [r for r in repos if lowered in r.lower()][:25]
+        return [app_commands.Choice(name=r, value=r) for r in matched]
+
+    @bot.tree.command(name="code", description="Run a coding task with Antigravity CLI in a new thread.")
+    @app_commands.describe(repo="Repository folder name in /workspace/projects", task="Coding instructions")
+    @app_commands.autocomplete(repo=repo_autocomplete)
+    async def code_command(interaction: discord.Interaction, repo: str, task: str) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        clean_task = task.strip()
+        if not clean_task:
+            await interaction.response.send_message("Task instructions cannot be empty.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            coding_channel = await bot.get_coding_channel()
+            starter = await coding_channel.send(
+                f"🧵 **New task** — `{repo}`\n> {clean_task[:1500]}"
+            )
+            thread = await starter.create_thread(name=make_thread_name(repo, clean_task))
+        except Exception as exc:
+            await interaction.followup.send(f"❌ Failed to create thread: {exc}", ephemeral=True)
+            return
+
+        await interaction.followup.send(
+            f"Thread created: {thread.mention}",
+            ephemeral=True,
+        )
+        bot.spawn_task(bot.run_coding_workflow(thread, repo, clean_task, is_revision=False))
+
+    @bot.tree.command(name="repos", description="List git repositories detected by the worker.")
+    async def repos_command(interaction: discord.Interaction) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            repos = await bot.worker.list_repos(use_cache=False)
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ Failed to list repos: {exc.message}", ephemeral=True)
+            return
+
+        if not repos:
+            await interaction.followup.send("No git repositories found in the worker workspace.", ephemeral=True)
+            return
+        formatted = "\n".join(f"• `{r}`" for r in repos)
+        await interaction.followup.send(f"**Available repos ({len(repos)}):**\n{formatted}", ephemeral=True)
+
+    @bot.tree.command(name="worker-status", description="Check worker health and agy login status.")
+    async def worker_status_command(interaction: discord.Interaction) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            data = await bot.worker.health()
+        except CodingWorkerError as exc:
+            await interaction.followup.send(f"❌ Worker unreachable: {exc.message}", ephemeral=True)
+            return
+
+        auth_ok = bool(data.get("agy_auth_ok"))
+        ssh_ok = bool(data.get("ssh_key_mounted"))
+        locks = data.get("active_locks") or {}
+        lock_text = ", ".join(f"`{k}` → `{v}`" for k, v in locks.items()) if locks else "None"
+
+        embed = discord.Embed(
+            title="Worker Status",
+            color=discord.Color.green() if auth_ok and ssh_ok else discord.Color.orange(),
+        )
+        embed.add_field(name="Workspace", value=f"`{data.get('workspace_root')}`", inline=False)
+        embed.add_field(
+            name="Antigravity CLI (`agy`)",
+            value=f"{'✅ Logged in' if auth_ok else '❌ Not logged in'}\n{str(data.get('agy_auth_message', ''))[:300]}",
+            inline=False,
+        )
+        embed.add_field(
+            name="SSH Key Mounted",
+            value="✅ Yes" if ssh_ok else "❌ Missing",
+            inline=True,
+        )
+        embed.add_field(
+            name="Known Hosts Mounted",
+            value="✅ Yes" if data.get("known_hosts_mounted") else "ℹ️ Optional (accept-new)",
+            inline=True,
+        )
+        embed.add_field(name="Active Repo Locks", value=lock_text[:1000], inline=False)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @bot.tree.command(name="clear", description="Clear LLM conversation history for this channel.")
+    async def clear_command(interaction: discord.Interaction) -> None:
+        if not bot.is_owner(interaction.user.id):
+            await interaction.response.send_message("Access denied.", ephemeral=True)
+            return
+
+        if interaction.channel_id is not None:
+            bot.agent.clear_history(interaction.channel_id)
+        await interaction.response.send_message("🧹 Conversation history cleared for this channel.", ephemeral=True)
+
+
+def main() -> None:
+    config = BotConfig.from_env()
+    bot = DailyAgentBot(config)
+    bot.run(config.discord_token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

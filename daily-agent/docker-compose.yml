@@ -1,0 +1,68 @@
+services:
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      WORKSPACE_ROOT: /workspace/projects
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET}
+      AGY_BIN: ${AGY_BIN:-agy}
+      AGY_MODEL: ${AGY_MODEL:-}
+      AGY_EFFORT: ${AGY_EFFORT:-}
+      AGY_MODE: ${AGY_MODE:-}
+      AGY_SKIP_PERMISSIONS: ${AGY_SKIP_PERMISSIONS:-true}
+      AGY_TIMEOUT_SECONDS: ${AGY_TIMEOUT_SECONDS:-540}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-Daily Agent Bot}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-daily-agent@localhost}
+      GIT_SSH_KEY_PATH: /run/secrets/git_ssh_key
+      GIT_SSH_KNOWN_HOSTS_PATH: /run/secrets/ssh_known_hosts
+    volumes:
+      - ${HOST_PROJECTS_DIR:-/workspace/projects}:/workspace/projects
+      - agy_gemini:/root/.gemini
+      - agy_config:/root/.config
+      # Dedicated SSH private key for pushes (used only when Approve & Push is clicked)
+      - ${HOST_SSH_KEY_PATH:-/opt/daily-agent/secrets/id_ed25519}:/run/secrets/git_ssh_key:ro
+      # Optional: uncomment after generating known_hosts with ssh-keyscan
+      # - ${HOST_SSH_KNOWN_HOSTS_PATH:-/opt/daily-agent/secrets/known_hosts}:/run/secrets/ssh_known_hosts:ro
+    networks:
+      - daily_agent_net
+    # Do not expose the worker port publicly or to the internet.
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - worker
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN}
+      OWNER_ID: ${OWNER_ID}
+      GUILD_ID: ${GUILD_ID:-}
+      DAILY_CHAT_CHANNEL_ID: ${DAILY_CHAT_CHANNEL_ID}
+      CODING_AGENT_CHANNEL_ID: ${CODING_AGENT_CHANNEL_ID}
+      VPS_LOGS_CHANNEL_ID: ${VPS_LOGS_CHANNEL_ID}
+      LLM_BASE_URL: ${LLM_BASE_URL}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_MODEL: ${LLM_MODEL}
+      LLM_SYSTEM_PROMPT: ${LLM_SYSTEM_PROMPT:-}
+      LLM_MAX_HISTORY: ${LLM_MAX_HISTORY:-20}
+      LLM_SUMMARIZE_DIFF: ${LLM_SUMMARIZE_DIFF:-true}
+      WORKER_URL: ${WORKER_URL:-http://worker:8000}
+      WORKER_SHARED_SECRET: ${WORKER_SHARED_SECRET}
+      DEFAULT_REPO: ${DEFAULT_REPO:-}
+      TASK_TIMEOUT_SECONDS: ${TASK_TIMEOUT_SECONDS:-600}
+    extra_hosts:
+      # Allows the bot container to reach 9router running on the VPS host
+      - "host.docker.internal:host-gateway"
+    networks:
+      - daily_agent_net
+
+volumes:
+  agy_gemini:
+  agy_config:
+
+networks:
+  daily_agent_net:
+    driver: bridge
